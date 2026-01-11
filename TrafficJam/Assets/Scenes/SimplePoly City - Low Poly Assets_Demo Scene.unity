@@ -13852,8 +13852,45 @@ PrefabInstance:
     m_RemovedComponents: []
     m_RemovedGameObjects: []
     m_AddedGameObjects: []
-    m_AddedComponents: []
+    m_AddedComponents:
+    - targetCorrespondingSourceObject: {fileID: 4316400049506879948, guid: f31360f80fe689249b47fb359d06dbb1, type: 3}
+      insertIndex: -1
+      addedObject: {fileID: 650187859}
   m_SourcePrefab: {fileID: 100100000, guid: f31360f80fe689249b47fb359d06dbb1, type: 3}
+--- !u!1 &650187858 stripped
+GameObject:
+  m_CorrespondingSourceObject: {fileID: 4316400049506879948, guid: f31360f80fe689249b47fb359d06dbb1, type: 3}
+  m_PrefabInstance: {fileID: 650187857}
+  m_PrefabAsset: {fileID: 0}
+--- !u!114 &650187859
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 650187858}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: a108cb5d38ca6ca08b02e17ab32bcffb, type: 3}
+  m_Name: 
+  m_EditorClassIdentifier: Assembly-CSharp::RoadAuthoring
+  roadType: 0
+  speedLimit: 60
+  movePaths:
+  - pathName: path 0
+    moveNodeTransforms: []
+    directionTo: 0
+    directionFrom: 0
+    useCustomColor: 0
+    gizmoColor: {r: 0.95, g: 0.18999998, b: 0.18999998, a: 1}
+  appendSpacing: 5
+  drawGizmos: 1
+  drawGizmosOnlyWhenSelected: 1
+  gizmoNodeSphereRadius: 0.25
+  gizmoForwardTickLength: 0.75
+  gizmoAlpha: 0.6
+  gizmoArrowMesh: {fileID: 0}
+  gizmoArrowMeshScale: 0.35
 --- !u!1001 &651236639
 PrefabInstance:
   m_ObjectHideFlags: 0

@@ -1,116 +1,226 @@
+// RoadAuthoring.cs
 using System;
-using System.Collections.Generic;
-using Unity.Collections;
 using Unity.Entities;
 using Unity.Mathematics;
-using Unity.VisualScripting;
-using UnityEditor.Experimental.GraphView;
 using UnityEngine;
 
-public enum RoadDirection {North, East, South, West}
+public enum RoadDirection { North, East, South, West }
 
-class RoadAuthoring : MonoBehaviour
+public class RoadAuthoring : MonoBehaviour
 {
-    // road types are not stored within the struct only on the baker to be used for the movepoint generation process
-    public enum RoadType { Straight, Corner, Intersection}
-    public RoadType roadType;
+    public enum RoadType : byte { Straight, Corner, Intersection }
 
-    public int speedLimit = 60;
-
-    [SerializeField] MovePathAuthoring[] movePaths;
-
+    [Serializable]
     public struct MovePathAuthoring
     {
+        public string pathName;
+
         public Transform[] moveNodeTransforms;
         public RoadDirection directionTo;
         public RoadDirection directionFrom;
-    } 
 
-    // masking for NESW NESW to from byte encoding on baker
+        public bool useCustomColor;
+        public Color gizmoColor;
+    }
 
-    class Baker : Baker<RoadAuthoring>
+    public RoadType roadType = RoadType.Straight;
+    public int speedLimit = 60;
+
+    [SerializeField] private MovePathAuthoring[] movePaths;
+
+    [SerializeField] public float appendSpacing = 5f;
+
+    [SerializeField] private bool drawGizmos = true;
+    [SerializeField] private bool drawGizmosOnlyWhenSelected = true;
+    [SerializeField] private float gizmoNodeSphereRadius = 0.25f;
+    [SerializeField] private float gizmoForwardTickLength = 0.75f;
+    [SerializeField] private float gizmoAlpha = 0.6f;
+    [SerializeField] private Mesh gizmoArrowMesh;
+    [SerializeField] private float gizmoArrowMeshScale = 0.35f;
+
+    private void OnDrawGizmos()
+    {
+        if (!drawGizmosOnlyWhenSelected)
+            DrawPathGizmos();
+    }
+
+    private void OnDrawGizmosSelected()
+    {
+        if (drawGizmosOnlyWhenSelected)
+            DrawPathGizmos();
+    }
+
+    private void DrawPathGizmos()
+    {
+        if (!drawGizmos || movePaths == null)
+            return;
+
+        for (int p = 0; p < movePaths.Length; p++)
+        {
+            MovePathAuthoring path = movePaths[p];
+            Transform[] arr = path.moveNodeTransforms;
+
+            if (arr == null || arr.Length == 0)
+                continue;
+
+            Color c = path.useCustomColor ? path.gizmoColor : ColorFromIndex(p);
+            c.a = gizmoAlpha;
+
+            Transform prev = null;
+            for (int i = 0; i < arr.Length; i++)
+            {
+                Transform t = arr[i];
+                if (t == null)
+                    continue;
+
+                Gizmos.color = c;
+                Gizmos.DrawSphere(t.position, gizmoNodeSphereRadius);
+
+                Vector3 fwdEnd = t.position + t.forward * gizmoForwardTickLength;
+                Gizmos.DrawLine(t.position, fwdEnd);
+
+                if (gizmoArrowMesh != null)
+                {
+                    Gizmos.DrawMesh(
+                        gizmoArrowMesh,
+                        t.position,
+                        t.rotation,
+                        Vector3.one * gizmoArrowMeshScale
+                    );
+                }
+
+                if (prev != null)
+                    Gizmos.DrawLine(prev.position, t.position);
+
+                prev = t;
+            }
+        }
+    }
+
+    public static Color ColorFromIndex(int index)
+    {
+        float h = Mathf.Repeat(index * 0.61803398875f, 1f);
+        return Color.HSVToRGB(h, 0.8f, 0.95f);
+    }
+
+    private static half3 ToHalf3(Vector3 v)
+    {
+        return new half3((half)v.x, (half)v.y, (half)v.z);
+    }
+
+    public class Baker : Baker<RoadAuthoring>
     {
         public override void Bake(RoadAuthoring authoring)
         {
             Entity entity = GetEntity(TransformUsageFlags.Dynamic);
+
             AddComponent(entity, new RoadMovementMeta
             {
-               speedLimit = authoring.speedLimit,
+                speedLimit = authoring.speedLimit,
+                roadType = authoring.roadType
             });
 
-            foreach(MovePathAuthoring movePathAuth in authoring.movePaths)
+            DynamicBuffer<MoveNode> nodes = AddBuffer<MoveNode>(entity);
+            DynamicBuffer<MovePath> paths = AddBuffer<MovePath>(entity);
+
+            if (authoring.movePaths == null)
+                return;
+
+            for (int p = 0; p < authoring.movePaths.Length; p++)
             {
-                NativeList<MoveNode> pathToAdd = new NativeList<MoveNode>();
+                MovePathAuthoring path = authoring.movePaths[p];
+                Transform[] arr = path.moveNodeTransforms;
 
-                Transform[] moveNodeTransforms = movePathAuth.moveNodeTransforms;
+                if (arr == null || arr.Length == 0)
+                    continue;
 
-                for(byte i = 0; i < moveNodeTransforms.Length; i++)
+                int validCount = 0;
+                for (int i = 0; i < arr.Length; i++)
+                    if (arr[i] != null) validCount++;
+
+                if (validCount == 0)
+                    continue;
+
+                if (nodes.Length > (ushort.MaxValue - validCount))
                 {
-                    Transform moveNodeT = moveNodeTransforms[i];
-
-                    MoveNode mn = new MoveNode
-                    {
-                        position = new half3(moveNodeT.position),
-                        orientation = new half3(moveNodeT.rotation.eulerAngles),
-                        nextIndex = byte.MaxValue, //sentinel value says noting after it
-                    };
-
-                    pathToAdd.Add(mn);
-
-                    if(i != 0)
-                    {
-                        MoveNode previousNode = pathToAdd[i - 1];
-                        previousNode.nextIndex = i;
-                        pathToAdd[i - 1] = previousNode;
-                    }
+                    Debug.LogError($"road '{authoring.name}' has too many move nodes for ushort indices.", authoring);
+                    return;
                 }
-                
+
+                ushort startIndex = (ushort)nodes.Length;
+                ushort localIndex = 0;
+
+                bool hasPrev = false;
+                ushort prevGlobal = 0;
+
+                for (int i = 0; i < arr.Length; i++)
+                {
+                    Transform t = arr[i];
+                    if (t == null)
+                        continue;
+
+                    ushort globalIndex = (ushort)(startIndex + localIndex);
+
+                    nodes.Add(new MoveNode
+                    {
+                        position = ToHalf3(t.position),
+                        orientation = ToHalf3(t.rotation.eulerAngles),
+                        nextIndex = ushort.MaxValue
+                    });
+
+                    if (hasPrev)
+                    {
+                        MoveNode prevNode = nodes[prevGlobal];
+                        prevNode.nextIndex = globalIndex;
+                        nodes[prevGlobal] = prevNode;
+                    }
+
+                    hasPrev = true;
+                    prevGlobal = globalIndex;
+                    localIndex++;
+                }
+
+                byte key = DirectionByteCodec.Pack(path.directionTo, path.directionFrom);
+
+                paths.Add(new MovePath
+                {
+                    key = key,
+                    startIndex = startIndex,
+                    length = localIndex
+                });
             }
         }
     }
 }
 
-public struct RoadPathNode : IComponentData
-{
-    public NativeHashMap<byte, MovePath> pathDictionary;
-    public NativeArray<byte> roadConnections;
-    // 0 = north 
-    // 1 = east 
-    // 2 = south 
-    // 3 = west 
-}
-
-//each road contains several movepaths which are made up of nodes
-// a move path describes a possible sequence of MoveNodes that a car must travel through when using the road
-// a car picks a move path based on their entry point from the previous node and the destination
-// it can also help to bake the sequences of move nodes that a car will travel through
-public struct MovePath : IBufferElementData
-{
-    public NativeList<MoveNode> value;
-}
-
-//a point which the car moves towards
-public struct MoveNode
-{
-    public half3 position;
-    public half3 orientation;
-    public byte nextIndex;
-}
-
 public struct RoadMovementMeta : IComponentData
 {
     public int speedLimit;
+    public RoadAuthoring.RoadType roadType;
+}
+
+public struct MovePath : IBufferElementData
+{
+    public byte key;
+    public ushort startIndex;
+    public ushort length;
+}
+
+public struct MoveNode : IBufferElementData
+{
+    public half3 position;
+    public half3 orientation;
+    public ushort nextIndex;
 }
 
 public static class DirectionByteCodec
 {
-    public static byte ToMask(Direction d)
+    public static byte ToMask(RoadDirection d)
     {
-        // n = 0 -> 1<<(3-0) = 8 (1000 north), E=1, S=2, W=3
         return (byte)(1 << (3 - (int)d));
     }
 
-    public static byte Pack(Direction directionTo, Direction directionFrom)
+    public static byte Pack(RoadDirection directionTo, RoadDirection directionFrom)
     {
         byte toMask = ToMask(directionTo);
         byte fromMask = ToMask(directionFrom);
@@ -121,40 +231,32 @@ public static class DirectionByteCodec
     {
         directionTo = default;
         directionFrom = default;
-        
-        byte toMask = (byte)(packed & 0x0F);
-        byte fromMask = (byte)((packed << 4) & 0x0F);
 
-        
-        if(!TryMaskToDirection(toMask, out directionTo))
-        {
+        byte toMask = (byte)(packed & 0x0F);
+        byte fromMask = (byte)((packed >> 4) & 0x0F);
+
+        if (!TryMaskToDirection(toMask, out directionTo))
             return false;
-        }
-        else if(!TryMaskToDirection(fromMask, out directionFrom))
-        {
+
+        if (!TryMaskToDirection(fromMask, out directionFrom))
             return false;
-        }
-        else
-        {
-            return true;
-        }
-        
+
+        return true;
     }
 
     private static bool TryMaskToDirection(byte mask, out RoadDirection d)
     {
         d = default;
 
-        // must be exactly one bit set, and only within 0001..1000
         if (mask == 0 || (mask & (mask - 1)) != 0 || (mask & 0x0F) != mask)
             return false;
 
         switch (mask)
         {
             case 0x8: d = RoadDirection.North; return true;
-            case 0x4: d = RoadDirection.East;  return true;
+            case 0x4: d = RoadDirection.East; return true;
             case 0x2: d = RoadDirection.South; return true;
-            case 0x1: d = RoadDirection.West;  return true;
+            case 0x1: d = RoadDirection.West; return true;
             default: return false;
         }
     }
