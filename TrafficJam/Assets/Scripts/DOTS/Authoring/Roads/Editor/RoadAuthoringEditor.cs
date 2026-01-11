@@ -25,19 +25,27 @@ public class RoadAuthoringEditor : Editor
     private SerializedProperty gizmoArrowMeshProp;
     private SerializedProperty gizmoArrowMeshScaleProp;
 
+    // anchor: lists
     private ReorderableList pathsList;
     private ReorderableList nodesList;
 
+    // anchor: selection
     private int activePathIndex = 0;
-
     private readonly List<int> selectedNode = new List<int>();
     private readonly List<int> moveTargetChoice = new List<int>();
 
     // anchor: ui-state
+    private Vector2 inspectorScroll;
+    private bool forceStackedLayout = false;
+    private const float AutoStackThreshold = 900f;
+
     private string pathSearch = "";
     private bool showAdvanced = false;
-    private bool showVisual = true;
     private bool showSceneTools = true;
+    private bool showVisual = true;
+    private bool showTransformTools = true;
+    private bool showMoveCopy = true;
+
     private int appendCount = 1;
 
     // anchor: scene-tools-state
@@ -51,6 +59,7 @@ public class RoadAuthoringEditor : Editor
     private const string PrefKeySceneClick = "RoadAuthoringEditor.SceneClickableNodes";
     private const string PrefKeySceneLabels = "RoadAuthoringEditor.SceneLabels";
 
+    // anchor: styles
     private GUIStyle headerStyle;
     private GUIStyle smallMutedStyle;
     private GUIStyle bigButtonStyle;
@@ -71,22 +80,22 @@ public class RoadAuthoringEditor : Editor
         gizmoArrowMeshProp = serializedObject.FindProperty("gizmoArrowMesh");
         gizmoArrowMeshScaleProp = serializedObject.FindProperty("gizmoArrowMeshScale");
 
-        int pathCount = (movePathsProp != null) ? movePathsProp.arraySize : 0;
-        EnsureStateSize(pathCount);
-
-        activePathIndex = Mathf.Clamp(activePathIndex, 0, Mathf.Max(0, pathCount - 1));
-
         sceneToolsEnabled = EditorPrefs.GetBool(PrefKeySceneEnabled, true);
         sceneDrawAllPaths = EditorPrefs.GetBool(PrefKeySceneAll, false);
         sceneClickableNodes = EditorPrefs.GetBool(PrefKeySceneClick, true);
         sceneLabels = EditorPrefs.GetBool(PrefKeySceneLabels, true);
 
-        BuildPathsList();
+        int pathCount = (movePathsProp != null) ? movePathsProp.arraySize : 0;
+        EnsureStateSize(pathCount);
+        activePathIndex = Mathf.Clamp(activePathIndex, 0, Mathf.Max(0, pathCount - 1));
 
-        if (pathsList != null)
-            pathsList.index = activePathIndex;
+        BuildPathsList();
+        if (pathsList != null) pathsList.index = activePathIndex;
 
         RebuildNodesList();
+
+        SceneView.duringSceneGui -= DuringSceneGUI;
+        SceneView.duringSceneGui += DuringSceneGUI;
     }
 
     private void OnDisable()
@@ -95,6 +104,8 @@ public class RoadAuthoringEditor : Editor
         EditorPrefs.SetBool(PrefKeySceneAll, sceneDrawAllPaths);
         EditorPrefs.SetBool(PrefKeySceneClick, sceneClickableNodes);
         EditorPrefs.SetBool(PrefKeySceneLabels, sceneLabels);
+
+        SceneView.duringSceneGui -= DuringSceneGUI;
     }
 
     public override void OnInspectorGUI()
@@ -104,20 +115,36 @@ public class RoadAuthoringEditor : Editor
         RoadAuthoring road = (RoadAuthoring)target;
 
         serializedObject.Update();
-        EnsureStateSize(movePathsProp.arraySize);
+        EnsureStateSize((movePathsProp != null) ? movePathsProp.arraySize : 0);
+
+        inspectorScroll = EditorGUILayout.BeginScrollView(inspectorScroll);
 
         DrawTopSection();
-
-        EditorGUILayout.Space(10);
-        EditorGUILayout.BeginHorizontal();
-
-        DrawLeftPathPane(road);
-
+        EditorGUILayout.Space(8);
+        DrawLayoutRow();
         EditorGUILayout.Space(10);
 
-        DrawRightSelectedPane(road);
+        float viewW = EditorGUIUtility.currentViewWidth;
+        bool stacked = forceStackedLayout || viewW < AutoStackThreshold;
 
-        EditorGUILayout.EndHorizontal();
+        if (stacked)
+        {
+            DrawLeftPathPane(road, true);
+            EditorGUILayout.Space(10);
+            DrawRightSelectedPane(road);
+        }
+        else
+        {
+            float leftW = Mathf.Clamp(viewW * 0.42f, 260f, 380f);
+
+            EditorGUILayout.BeginHorizontal();
+            DrawLeftPathPane(road, false, leftW);
+            EditorGUILayout.Space(10);
+            DrawRightSelectedPane(road);
+            EditorGUILayout.EndHorizontal();
+        }
+
+        EditorGUILayout.EndScrollView();
 
         serializedObject.ApplyModifiedProperties();
     }
@@ -131,10 +158,27 @@ public class RoadAuthoringEditor : Editor
         EditorGUILayout.PropertyField(appendSpacingProp, new GUIContent("append spacing"));
     }
 
-    // anchor: left-pane
-    private void DrawLeftPathPane(RoadAuthoring road)
+    // anchor: layout-row
+    private void DrawLayoutRow()
     {
-        EditorGUILayout.BeginVertical(GUILayout.MinWidth(290), GUILayout.MaxWidth(380));
+        EditorGUILayout.BeginVertical("box");
+
+        EditorGUILayout.BeginHorizontal();
+        forceStackedLayout = EditorGUILayout.ToggleLeft("force stacked layout", forceStackedLayout, GUILayout.Width(170));
+        GUILayout.FlexibleSpace();
+        EditorGUILayout.LabelField($"auto stacks < {AutoStackThreshold:0}px", smallMutedStyle);
+        EditorGUILayout.EndHorizontal();
+
+        EditorGUILayout.LabelField("tip: stacked layout keeps everything reachable on smaller inspector widths.", smallMutedStyle);
+
+        EditorGUILayout.EndVertical();
+    }
+
+    // anchor: left-pane
+    private void DrawLeftPathPane(RoadAuthoring road, bool stacked, float fixedWidth = 0f)
+    {
+        if (!stacked) EditorGUILayout.BeginVertical(GUILayout.Width(fixedWidth));
+        else EditorGUILayout.BeginVertical();
 
         EditorGUILayout.BeginHorizontal();
         EditorGUILayout.LabelField("paths", headerStyle);
@@ -143,9 +187,7 @@ public class RoadAuthoringEditor : Editor
         if (GUILayout.Button("add", miniButtonStyle, GUILayout.Width(54), GUILayout.Height(20)))
         {
             AddNewPath(road);
-            activePathIndex = Mathf.Clamp(movePathsProp.arraySize - 1, 0, Mathf.Max(0, movePathsProp.arraySize - 1));
-            if (pathsList != null) pathsList.index = activePathIndex;
-            RebuildNodesList();
+            ApplyAndExitGUI();
         }
 
         EditorGUILayout.EndHorizontal();
@@ -159,11 +201,12 @@ public class RoadAuthoringEditor : Editor
         EditorGUILayout.EndHorizontal();
 
         EditorGUILayout.LabelField("tip: search dims non-matches (reorder stays stable).", smallMutedStyle);
-
         EditorGUILayout.Space(4);
 
         if (pathsList != null)
             pathsList.DoLayoutList();
+        else
+            EditorGUILayout.HelpBox("movePaths list not found. check field name: movePaths.", MessageType.Warning);
 
         EditorGUILayout.EndVertical();
     }
@@ -171,16 +214,18 @@ public class RoadAuthoringEditor : Editor
     // anchor: right-pane
     private void DrawRightSelectedPane(RoadAuthoring road)
     {
-        EditorGUILayout.BeginVertical(GUILayout.MinWidth(460));
+        EditorGUILayout.BeginVertical();
 
-        if (movePathsProp.arraySize == 0)
+        int pathCount = (movePathsProp != null) ? movePathsProp.arraySize : 0;
+        if (pathCount == 0)
         {
             EditorGUILayout.HelpBox("no paths yet. click 'add'.", MessageType.Info);
             EditorGUILayout.EndVertical();
             return;
         }
 
-        activePathIndex = Mathf.Clamp(activePathIndex, 0, movePathsProp.arraySize - 1);
+        activePathIndex = Mathf.Clamp(activePathIndex, 0, pathCount - 1);
+        if (pathsList != null) pathsList.index = activePathIndex;
 
         SerializedProperty pathProp = movePathsProp.GetArrayElementAtIndex(activePathIndex);
 
@@ -213,6 +258,7 @@ public class RoadAuthoringEditor : Editor
         EditorGUILayout.EndVertical();
     }
 
+    // anchor: selected-header
     private void DrawSelectedHeader(RoadAuthoring road, SerializedProperty nameProp, SerializedProperty fromProp, SerializedProperty toProp, Color previewColor)
     {
         Rect r = EditorGUILayout.GetControlRect(false, 28);
@@ -228,33 +274,57 @@ public class RoadAuthoringEditor : Editor
         Rect right = new Rect(r.x + r.width * 0.64f, r.y + 2, r.width * 0.36f, r.height);
         EditorGUI.LabelField(right, dir, smallMutedStyle);
 
-        EditorGUILayout.BeginHorizontal();
-        GUILayout.FlexibleSpace();
+        float viewW = EditorGUIUtility.currentViewWidth;
+        bool narrow = viewW < 560f;
 
-        if (GUILayout.Button("focus path", miniButtonStyle, GUILayout.Width(92), GUILayout.Height(20)))
+        if (narrow)
         {
-            SerializedProperty p = movePathsProp.GetArrayElementAtIndex(activePathIndex);
-            FocusPathNodes(p.FindPropertyRelative("moveNodeTransforms"));
-        }
+            EditorGUILayout.BeginHorizontal();
+            if (GUILayout.Button("focus path", miniButtonStyle, GUILayout.Height(20)))
+                FocusPathNodes(movePathsProp.GetArrayElementAtIndex(activePathIndex).FindPropertyRelative("moveNodeTransforms"));
+            EditorGUILayout.EndHorizontal();
 
-        if (DangerButton("delete path", miniButtonStyle, GUILayout.Width(92), GUILayout.Height(20)))
-        {
-            if (EditorUtility.DisplayDialog(
-                "delete path?",
-                "this removes the path entry (it will not delete node gameobjects).",
-                "delete",
-                "cancel"))
+            EditorGUILayout.BeginHorizontal();
+            if (DangerButton("delete path", miniButtonStyle, GUILayout.Height(20)))
             {
-                DeletePath(road, activePathIndex);
-                activePathIndex = Mathf.Clamp(activePathIndex, 0, Mathf.Max(0, movePathsProp.arraySize - 1));
-                if (pathsList != null) pathsList.index = activePathIndex;
-                RebuildNodesList();
+                if (EditorUtility.DisplayDialog(
+                    "delete path?",
+                    "this removes the path entry (it will not delete node gameobjects).",
+                    "delete",
+                    "cancel"))
+                {
+                    DeletePath(road, activePathIndex);
+                    ApplyAndExitGUI();
+                }
             }
+            EditorGUILayout.EndHorizontal();
         }
+        else
+        {
+            EditorGUILayout.BeginHorizontal();
+            GUILayout.FlexibleSpace();
 
-        EditorGUILayout.EndHorizontal();
+            if (GUILayout.Button("focus path", miniButtonStyle, GUILayout.Width(92), GUILayout.Height(20)))
+                FocusPathNodes(movePathsProp.GetArrayElementAtIndex(activePathIndex).FindPropertyRelative("moveNodeTransforms"));
+
+            if (DangerButton("delete path", miniButtonStyle, GUILayout.Width(92), GUILayout.Height(20)))
+            {
+                if (EditorUtility.DisplayDialog(
+                    "delete path?",
+                    "this removes the path entry (it will not delete node gameobjects).",
+                    "delete",
+                    "cancel"))
+                {
+                    DeletePath(road, activePathIndex);
+                    ApplyAndExitGUI();
+                }
+            }
+
+            EditorGUILayout.EndHorizontal();
+        }
     }
 
+    // anchor: selected-settings
     private void DrawSelectedPathSettings(
         SerializedProperty nameProp,
         SerializedProperty fromProp,
@@ -264,15 +334,25 @@ public class RoadAuthoringEditor : Editor
         Color previewColor)
     {
         EditorGUILayout.BeginVertical("box");
-
         EditorGUILayout.LabelField("path settings", EditorStyles.boldLabel);
 
         EditorGUILayout.PropertyField(nameProp, new GUIContent("name"));
 
-        EditorGUILayout.BeginHorizontal();
-        EditorGUILayout.PropertyField(fromProp, new GUIContent("from"));
-        EditorGUILayout.PropertyField(toProp, new GUIContent("to"));
-        EditorGUILayout.EndHorizontal();
+        float viewW = EditorGUIUtility.currentViewWidth;
+        bool narrow = viewW < 520f;
+
+        if (narrow)
+        {
+            EditorGUILayout.PropertyField(fromProp, new GUIContent("from"));
+            EditorGUILayout.PropertyField(toProp, new GUIContent("to"));
+        }
+        else
+        {
+            EditorGUILayout.BeginHorizontal();
+            EditorGUILayout.PropertyField(fromProp, new GUIContent("from"));
+            EditorGUILayout.PropertyField(toProp, new GUIContent("to"));
+            EditorGUILayout.EndHorizontal();
+        }
 
         EditorGUILayout.BeginHorizontal();
         EditorGUILayout.PropertyField(useColorProp, new GUIContent("custom color"));
@@ -283,7 +363,6 @@ public class RoadAuthoringEditor : Editor
         EditorGUILayout.EndHorizontal();
 
         EditorGUILayout.Space(4);
-
         Rect bar = EditorGUILayout.GetControlRect(false, 6);
         EditorGUI.DrawRect(bar, previewColor);
 
@@ -296,89 +375,275 @@ public class RoadAuthoringEditor : Editor
         int sel = GetSelectedNodeIndex(activePathIndex, nodesProp.arraySize);
         Transform selT = GetNodeAt(nodesProp, sel);
 
+        float viewW = EditorGUIUtility.currentViewWidth;
+        bool narrow = viewW < 600f;
+        bool veryNarrow = viewW < 480f;
+
         EditorGUILayout.BeginVertical("box");
         EditorGUILayout.LabelField("node actions", EditorStyles.boldLabel);
 
-        EditorGUILayout.BeginHorizontal();
-        appendCount = Mathf.Clamp(EditorGUILayout.IntField(appendCount, GUILayout.Width(48)), 1, 64);
-        EditorGUILayout.LabelField("append count", GUILayout.Width(90));
-
-        GUILayout.FlexibleSpace();
-
-        if (GUILayout.Button("append", bigButtonStyle, GUILayout.Height(24), GUILayout.Width(90)))
+        if (narrow)
         {
-            for (int i = 0; i < appendCount; i++)
-                AppendNewNodeAt(road, activePathIndex, pathName, nodesProp, -1);
+            EditorGUILayout.BeginHorizontal();
+            appendCount = Mathf.Clamp(EditorGUILayout.IntField(appendCount, GUILayout.Width(48)), 1, 64);
+            EditorGUILayout.LabelField("append count", GUILayout.Width(90));
+            GUILayout.FlexibleSpace();
+            EditorGUILayout.EndHorizontal();
 
-            RebuildNodesList();
+            EditorGUILayout.BeginHorizontal();
+            if (GUILayout.Button("append", bigButtonStyle, GUILayout.Height(24)))
+            {
+                for (int i = 0; i < appendCount; i++)
+                    AppendNewNodeAt(road, activePathIndex, pathName, nodesProp, -1);
+
+                RebuildNodesList();
+                SceneView.RepaintAll();
+                ApplyAndExitGUI();
+            }
+
+            EditorGUI.BeginDisabledGroup(selT == null);
+            if (GUILayout.Button("insert after", bigButtonStyle, GUILayout.Height(24)))
+            {
+                AppendNewNodeAt(road, activePathIndex, pathName, nodesProp, sel);
+                RebuildNodesList();
+                SceneView.RepaintAll();
+                ApplyAndExitGUI();
+            }
+            EditorGUI.EndDisabledGroup();
+            EditorGUILayout.EndHorizontal();
         }
-
-        EditorGUI.BeginDisabledGroup(selT == null);
-        if (GUILayout.Button("insert after", bigButtonStyle, GUILayout.Height(24), GUILayout.Width(110)))
+        else
         {
-            AppendNewNodeAt(road, activePathIndex, pathName, nodesProp, sel);
-            RebuildNodesList();
-        }
-        EditorGUI.EndDisabledGroup();
+            EditorGUILayout.BeginHorizontal();
+            appendCount = Mathf.Clamp(EditorGUILayout.IntField(appendCount, GUILayout.Width(48)), 1, 64);
+            EditorGUILayout.LabelField("append count", GUILayout.Width(90));
+            GUILayout.FlexibleSpace();
 
-        EditorGUILayout.EndHorizontal();
+            if (GUILayout.Button("append", bigButtonStyle, GUILayout.Height(24), GUILayout.Width(90)))
+            {
+                for (int i = 0; i < appendCount; i++)
+                    AppendNewNodeAt(road, activePathIndex, pathName, nodesProp, -1);
+
+                RebuildNodesList();
+                SceneView.RepaintAll();
+                ApplyAndExitGUI();
+            }
+
+            EditorGUI.BeginDisabledGroup(selT == null);
+            if (GUILayout.Button("insert after", bigButtonStyle, GUILayout.Height(24), GUILayout.Width(110)))
+            {
+                AppendNewNodeAt(road, activePathIndex, pathName, nodesProp, sel);
+                RebuildNodesList();
+                SceneView.RepaintAll();
+                ApplyAndExitGUI();
+            }
+            EditorGUI.EndDisabledGroup();
+
+            EditorGUILayout.EndHorizontal();
+        }
 
         EditorGUILayout.Space(4);
 
-        EditorGUILayout.BeginHorizontal();
-
-        if (GUILayout.Button("auto orient", miniButtonStyle, GUILayout.Height(22)))
+        if (veryNarrow)
         {
-            AutoOrientNodesAlongPath(road, nodesProp);
-            SceneView.RepaintAll();
-        }
+            if (GUILayout.Button("auto orient", miniButtonStyle, GUILayout.Height(22)))
+            {
+                AutoOrientNodesAlongPath(road, nodesProp);
+                SceneView.RepaintAll();
+            }
 
-        if (GUILayout.Button("rename nodes", miniButtonStyle, GUILayout.Height(22)))
+            if (GUILayout.Button("rename nodes", miniButtonStyle, GUILayout.Height(22)))
+            {
+                RenameNodes(road, activePathIndex, nodesProp);
+                SceneView.RepaintAll();
+            }
+
+            if (GUILayout.Button("clear nulls", miniButtonStyle, GUILayout.Height(22)))
+            {
+                ClearNulls(road, nodesProp);
+                RebuildNodesList();
+                SceneView.RepaintAll();
+                ApplyAndExitGUI();
+            }
+
+            if (GUILayout.Button("reverse", miniButtonStyle, GUILayout.Height(22)))
+            {
+                ReverseNodes(road, nodesProp);
+                RebuildNodesList();
+                SceneView.RepaintAll();
+            }
+
+            if (GUILayout.Button("remove last", miniButtonStyle, GUILayout.Height(22)))
+            {
+                RemoveLastNode(road, nodesProp);
+                RebuildNodesList();
+                SceneView.RepaintAll();
+                ApplyAndExitGUI();
+            }
+        }
+        else if (narrow)
         {
-            RenameNodes(road, activePathIndex, nodesProp);
-        }
+            EditorGUILayout.BeginHorizontal();
+            if (GUILayout.Button("auto orient", miniButtonStyle, GUILayout.Height(22)))
+            {
+                AutoOrientNodesAlongPath(road, nodesProp);
+                SceneView.RepaintAll();
+            }
+            if (GUILayout.Button("rename nodes", miniButtonStyle, GUILayout.Height(22)))
+            {
+                RenameNodes(road, activePathIndex, nodesProp);
+                SceneView.RepaintAll();
+            }
+            EditorGUILayout.EndHorizontal();
 
-        if (GUILayout.Button("clear nulls", miniButtonStyle, GUILayout.Height(22)))
+            EditorGUILayout.BeginHorizontal();
+            if (GUILayout.Button("clear nulls", miniButtonStyle, GUILayout.Height(22)))
+            {
+                ClearNulls(road, nodesProp);
+                RebuildNodesList();
+                SceneView.RepaintAll();
+                ApplyAndExitGUI();
+            }
+            if (GUILayout.Button("reverse", miniButtonStyle, GUILayout.Height(22)))
+            {
+                ReverseNodes(road, nodesProp);
+                RebuildNodesList();
+                SceneView.RepaintAll();
+            }
+            if (GUILayout.Button("remove last", miniButtonStyle, GUILayout.Height(22)))
+            {
+                RemoveLastNode(road, nodesProp);
+                RebuildNodesList();
+                SceneView.RepaintAll();
+                ApplyAndExitGUI();
+            }
+            EditorGUILayout.EndHorizontal();
+        }
+        else
         {
-            ClearNulls(road, nodesProp);
-            RebuildNodesList();
-        }
+            EditorGUILayout.BeginHorizontal();
 
-        if (GUILayout.Button("reverse", miniButtonStyle, GUILayout.Height(22)))
-        {
-            ReverseNodes(road, nodesProp);
-            RebuildNodesList();
-        }
+            if (GUILayout.Button("auto orient", miniButtonStyle, GUILayout.Height(22)))
+            {
+                AutoOrientNodesAlongPath(road, nodesProp);
+                SceneView.RepaintAll();
+            }
 
-        EditorGUILayout.EndHorizontal();
+            if (GUILayout.Button("rename nodes", miniButtonStyle, GUILayout.Height(22)))
+            {
+                RenameNodes(road, activePathIndex, nodesProp);
+                SceneView.RepaintAll();
+            }
+
+            if (GUILayout.Button("clear nulls", miniButtonStyle, GUILayout.Height(22)))
+            {
+                ClearNulls(road, nodesProp);
+                RebuildNodesList();
+                SceneView.RepaintAll();
+                ApplyAndExitGUI();
+            }
+
+            if (GUILayout.Button("reverse", miniButtonStyle, GUILayout.Height(22)))
+            {
+                ReverseNodes(road, nodesProp);
+                RebuildNodesList();
+                SceneView.RepaintAll();
+            }
+
+            if (GUILayout.Button("remove last", miniButtonStyle, GUILayout.Height(22)))
+            {
+                RemoveLastNode(road, nodesProp);
+                RebuildNodesList();
+                SceneView.RepaintAll();
+                ApplyAndExitGUI();
+            }
+
+            EditorGUILayout.EndHorizontal();
+        }
 
         EditorGUILayout.Space(6);
 
-        EditorGUILayout.BeginHorizontal();
-
         EditorGUI.BeginDisabledGroup(selT == null);
 
-        if (GUILayout.Button("focus selected", GUILayout.Height(22)))
-            FocusTransform(selT);
-
-        if (DangerButton("del ref", GUILayout.Height(22)))
+        if (veryNarrow)
         {
-            Undo.RecordObject(road, "delete move node ref");
-            RemoveArrayElementAt(nodesProp, sel);
-            selectedNode[activePathIndex] = -1;
-            MarkDirty(road);
-            RebuildNodesList();
+            if (GUILayout.Button("focus selected", GUILayout.Height(22)))
+                FocusTransform(selT);
+
+            if (DangerButton("del ref", GUILayout.Height(22)))
+            {
+                Undo.RecordObject(road, "delete move node ref");
+                RemoveArrayElementAt(nodesProp, sel);
+                selectedNode[activePathIndex] = -1;
+                MarkDirty(road);
+                RebuildNodesList();
+                SceneView.RepaintAll();
+                ApplyAndExitGUI();
+            }
+
+            if (DangerButton("del go", GUILayout.Height(22)))
+            {
+                TryDeleteSelectedNodeGameObject(road, nodesProp, sel);
+                SceneView.RepaintAll();
+                ApplyAndExitGUI();
+            }
         }
-
-        if (DangerButton("del go", GUILayout.Height(22)))
+        else if (narrow)
         {
-            TryDeleteSelectedNodeGameObject(road, nodesProp, sel);
-            RebuildNodesList();
+            EditorGUILayout.BeginHorizontal();
+            if (GUILayout.Button("focus selected", GUILayout.Height(22)))
+                FocusTransform(selT);
+            EditorGUILayout.EndHorizontal();
+
+            EditorGUILayout.BeginHorizontal();
+            if (DangerButton("del ref", GUILayout.Height(22)))
+            {
+                Undo.RecordObject(road, "delete move node ref");
+                RemoveArrayElementAt(nodesProp, sel);
+                selectedNode[activePathIndex] = -1;
+                MarkDirty(road);
+                RebuildNodesList();
+                SceneView.RepaintAll();
+                ApplyAndExitGUI();
+            }
+
+            if (DangerButton("del go", GUILayout.Height(22)))
+            {
+                TryDeleteSelectedNodeGameObject(road, nodesProp, sel);
+                SceneView.RepaintAll();
+                ApplyAndExitGUI();
+            }
+            EditorGUILayout.EndHorizontal();
+        }
+        else
+        {
+            EditorGUILayout.BeginHorizontal();
+
+            if (GUILayout.Button("focus selected", GUILayout.Height(22)))
+                FocusTransform(selT);
+
+            if (DangerButton("del ref", GUILayout.Height(22)))
+            {
+                Undo.RecordObject(road, "delete move node ref");
+                RemoveArrayElementAt(nodesProp, sel);
+                selectedNode[activePathIndex] = -1;
+                MarkDirty(road);
+                RebuildNodesList();
+                SceneView.RepaintAll();
+                ApplyAndExitGUI();
+            }
+
+            if (DangerButton("del go", GUILayout.Height(22)))
+            {
+                TryDeleteSelectedNodeGameObject(road, nodesProp, sel);
+                SceneView.RepaintAll();
+                ApplyAndExitGUI();
+            }
+
+            EditorGUILayout.EndHorizontal();
         }
 
         EditorGUI.EndDisabledGroup();
-
-        EditorGUILayout.EndHorizontal();
 
         EditorGUILayout.EndVertical();
     }
@@ -402,7 +667,7 @@ public class RoadAuthoringEditor : Editor
         EditorGUILayout.EndVertical();
     }
 
-    // anchor: advanced-section
+    // anchor: advanced
     private void DrawAdvancedSection(RoadAuthoring road, SerializedProperty nodesProp)
     {
         showAdvanced = EditorGUILayout.Foldout(showAdvanced, "advanced", true);
@@ -410,59 +675,14 @@ public class RoadAuthoringEditor : Editor
             return;
 
         DrawSceneToolsSection();
-
         EditorGUILayout.Space(6);
-
         DrawVisualSection();
-
         EditorGUILayout.Space(6);
-
-        EditorGUILayout.BeginVertical("box");
-        EditorGUILayout.LabelField("transform tools", EditorStyles.boldLabel);
-
-        EditorGUILayout.BeginHorizontal();
-        if (GUILayout.Button("mirror x", miniButtonStyle, GUILayout.Height(22)))
-            MirrorPath(road, activePathIndex, MirrorAxis.X);
-        if (GUILayout.Button("mirror y", miniButtonStyle, GUILayout.Height(22)))
-            MirrorPath(road, activePathIndex, MirrorAxis.Y);
-        if (GUILayout.Button("mirror z", miniButtonStyle, GUILayout.Height(22)))
-            MirrorPath(road, activePathIndex, MirrorAxis.Z);
-        EditorGUILayout.EndHorizontal();
-
-        EditorGUILayout.Space(8);
-
-        EditorGUILayout.LabelField("move/copy selected node", EditorStyles.boldLabel);
-
-        int sel = GetSelectedNodeIndex(activePathIndex, nodesProp.arraySize);
-        Transform selT = GetNodeAt(nodesProp, sel);
-
-        EditorGUI.BeginDisabledGroup(selT == null || movePathsProp.arraySize < 2);
-
-        int[] otherPaths = GetOtherPathIndices(activePathIndex);
-        string[] otherLabels = GetOtherPathLabels(activePathIndex);
-
-        int choice = Mathf.Clamp(moveTargetChoice[activePathIndex], 0, Mathf.Max(0, otherPaths.Length - 1));
-        EditorGUILayout.BeginHorizontal();
-        EditorGUILayout.LabelField("target path", GUILayout.Width(80));
-        choice = EditorGUILayout.Popup(choice, otherLabels);
-        moveTargetChoice[activePathIndex] = choice;
-
-        int toPathIndex = otherPaths.Length > 0 ? otherPaths[choice] : -1;
-
-        if (GUILayout.Button("move", miniButtonStyle, GUILayout.Width(64), GUILayout.Height(20)))
-            MoveSelectedNodeToPath(road, activePathIndex, toPathIndex);
-
-        if (GUILayout.Button("copy", miniButtonStyle, GUILayout.Width(64), GUILayout.Height(20)))
-            CopySelectedNodeToPath(road, activePathIndex, toPathIndex);
-
-        EditorGUILayout.EndHorizontal();
-
-        EditorGUI.EndDisabledGroup();
-
-        EditorGUILayout.EndVertical();
+        DrawTransformToolsSection(road);
+        EditorGUILayout.Space(6);
+        DrawMoveCopySection(road, nodesProp);
     }
 
-    // anchor: scene-tools-section
     private void DrawSceneToolsSection()
     {
         showSceneTools = EditorGUILayout.Foldout(showSceneTools, "scene tools", true);
@@ -471,19 +691,31 @@ public class RoadAuthoringEditor : Editor
 
         EditorGUILayout.BeginVertical("box");
 
-        EditorGUILayout.BeginHorizontal();
-        sceneToolsEnabled = EditorGUILayout.ToggleLeft("enabled", sceneToolsEnabled, GUILayout.Width(90));
-        sceneDrawAllPaths = EditorGUILayout.ToggleLeft("draw all paths", sceneDrawAllPaths, GUILayout.Width(120));
-        sceneClickableNodes = EditorGUILayout.ToggleLeft("clickable nodes", sceneClickableNodes, GUILayout.Width(130));
-        sceneLabels = EditorGUILayout.ToggleLeft("labels", sceneLabels, GUILayout.Width(70));
-        EditorGUILayout.EndHorizontal();
+        float viewW = EditorGUIUtility.currentViewWidth;
+        bool narrow = viewW < 640f;
+
+        if (narrow)
+        {
+            sceneToolsEnabled = EditorGUILayout.ToggleLeft("enabled", sceneToolsEnabled);
+            sceneDrawAllPaths = EditorGUILayout.ToggleLeft("draw all paths", sceneDrawAllPaths);
+            sceneClickableNodes = EditorGUILayout.ToggleLeft("clickable nodes", sceneClickableNodes);
+            sceneLabels = EditorGUILayout.ToggleLeft("labels", sceneLabels);
+        }
+        else
+        {
+            EditorGUILayout.BeginHorizontal();
+            sceneToolsEnabled = EditorGUILayout.ToggleLeft("enabled", sceneToolsEnabled, GUILayout.Width(90));
+            sceneDrawAllPaths = EditorGUILayout.ToggleLeft("draw all paths", sceneDrawAllPaths, GUILayout.Width(120));
+            sceneClickableNodes = EditorGUILayout.ToggleLeft("clickable nodes", sceneClickableNodes, GUILayout.Width(130));
+            sceneLabels = EditorGUILayout.ToggleLeft("labels", sceneLabels, GUILayout.Width(70));
+            EditorGUILayout.EndHorizontal();
+        }
 
         EditorGUILayout.LabelField("tip: click nodes in scene to select. selected node highlights.", smallMutedStyle);
 
         EditorGUILayout.EndVertical();
     }
 
-    // anchor: visual-section
     private void DrawVisualSection()
     {
         showVisual = EditorGUILayout.Foldout(showVisual, "visual", true);
@@ -528,9 +760,118 @@ public class RoadAuthoringEditor : Editor
         EditorGUILayout.EndVertical();
     }
 
+    private void DrawTransformToolsSection(RoadAuthoring road)
+    {
+        showTransformTools = EditorGUILayout.Foldout(showTransformTools, "transform tools", true);
+        if (!showTransformTools)
+            return;
+
+        EditorGUILayout.BeginVertical("box");
+        EditorGUILayout.LabelField("mirror active path (creates a new path)", smallMutedStyle);
+
+        float viewW = EditorGUIUtility.currentViewWidth;
+        bool narrow = viewW < 520f;
+
+        if (narrow)
+        {
+            if (GUILayout.Button("mirror x", miniButtonStyle, GUILayout.Height(22)))
+            {
+                MirrorPath(road, activePathIndex, MirrorAxis.X);
+                ApplyAndExitGUI();
+            }
+            if (GUILayout.Button("mirror y", miniButtonStyle, GUILayout.Height(22)))
+            {
+                MirrorPath(road, activePathIndex, MirrorAxis.Y);
+                ApplyAndExitGUI();
+            }
+            if (GUILayout.Button("mirror z", miniButtonStyle, GUILayout.Height(22)))
+            {
+                MirrorPath(road, activePathIndex, MirrorAxis.Z);
+                ApplyAndExitGUI();
+            }
+        }
+        else
+        {
+            EditorGUILayout.BeginHorizontal();
+            if (GUILayout.Button("mirror x", miniButtonStyle, GUILayout.Height(22)))
+            {
+                MirrorPath(road, activePathIndex, MirrorAxis.X);
+                ApplyAndExitGUI();
+            }
+            if (GUILayout.Button("mirror y", miniButtonStyle, GUILayout.Height(22)))
+            {
+                MirrorPath(road, activePathIndex, MirrorAxis.Y);
+                ApplyAndExitGUI();
+            }
+            if (GUILayout.Button("mirror z", miniButtonStyle, GUILayout.Height(22)))
+            {
+                MirrorPath(road, activePathIndex, MirrorAxis.Z);
+                ApplyAndExitGUI();
+            }
+            EditorGUILayout.EndHorizontal();
+        }
+
+        EditorGUILayout.EndVertical();
+    }
+
+    private void DrawMoveCopySection(RoadAuthoring road, SerializedProperty fromNodes)
+    {
+        showMoveCopy = EditorGUILayout.Foldout(showMoveCopy, "move/copy selected node", true);
+        if (!showMoveCopy)
+            return;
+
+        EditorGUILayout.BeginVertical("box");
+
+        int sel = GetSelectedNodeIndex(activePathIndex, fromNodes.arraySize);
+        Transform selT = GetNodeAt(fromNodes, sel);
+
+        if (movePathsProp.arraySize < 2)
+        {
+            EditorGUILayout.LabelField("need at least 2 paths.", smallMutedStyle);
+            EditorGUILayout.EndVertical();
+            return;
+        }
+
+        EditorGUI.BeginDisabledGroup(selT == null);
+
+        int[] otherPaths = GetOtherPathIndices(activePathIndex);
+        string[] otherLabels = GetOtherPathLabels(activePathIndex);
+
+        int choice = Mathf.Clamp(moveTargetChoice[activePathIndex], 0, Mathf.Max(0, otherPaths.Length - 1));
+        EditorGUILayout.LabelField("target path", EditorStyles.boldLabel);
+        choice = EditorGUILayout.Popup(choice, otherLabels);
+        moveTargetChoice[activePathIndex] = choice;
+
+        int toPathIndex = otherPaths.Length > 0 ? otherPaths[choice] : -1;
+
+        EditorGUILayout.BeginHorizontal();
+        if (GUILayout.Button("move", miniButtonStyle, GUILayout.Height(20)))
+        {
+            MoveSelectedNodeToPath(road, activePathIndex, toPathIndex);
+            ApplyAndExitGUI();
+        }
+
+        if (GUILayout.Button("copy", miniButtonStyle, GUILayout.Height(20)))
+        {
+            CopySelectedNodeToPath(road, activePathIndex, toPathIndex);
+            ApplyAndExitGUI();
+        }
+        EditorGUILayout.EndHorizontal();
+
+        EditorGUI.EndDisabledGroup();
+
+        EditorGUILayout.EndVertical();
+    }
+
     // anchor: paths-list
     private void BuildPathsList()
     {
+        if (movePathsProp == null)
+        {
+            pathsList = null;
+            return;
+        }
+
         pathsList = new ReorderableList(serializedObject, movePathsProp, true, true, false, false);
 
         pathsList.drawHeaderCallback = rect =>
@@ -543,19 +884,23 @@ public class RoadAuthoringEditor : Editor
             activePathIndex = Mathf.Clamp(list.index, 0, Mathf.Max(0, movePathsProp.arraySize - 1));
             RebuildNodesList();
             Repaint();
+            SceneView.RepaintAll();
         };
 
-        pathsList.onReorderCallbackWithDetails = (list, oldIndex, newIndex) =>
+        pathsList.onReorderCallback = list =>
         {
-            MoveListElement(selectedNode, oldIndex, newIndex);
-            MoveListElement(moveTargetChoice, oldIndex, newIndex);
+            for (int i = 0; i < selectedNode.Count; i++) selectedNode[i] = -1;
+            for (int i = 0; i < moveTargetChoice.Count; i++) moveTargetChoice[i] = 0;
 
             MarkDirty((RoadAuthoring)target);
 
-            activePathIndex = Mathf.Clamp(newIndex, 0, Mathf.Max(0, movePathsProp.arraySize - 1));
+            activePathIndex = Mathf.Clamp(list.index, 0, Mathf.Max(0, movePathsProp.arraySize - 1));
             RebuildNodesList();
             Repaint();
+            SceneView.RepaintAll();
         };
+
+        pathsList.elementHeight = 22f;
 
         pathsList.drawElementCallback = (rect, index, isActive, isFocused) =>
         {
@@ -579,9 +924,9 @@ public class RoadAuthoringEditor : Editor
             int total = nodesProp.arraySize;
             int nonNull = total - nulls;
 
-            Color oldGui = GUI.color;
+            Color old = GUI.color;
             if (!match)
-                GUI.color = new Color(oldGui.r, oldGui.g, oldGui.b, 0.35f);
+                GUI.color = new Color(old.r, old.g, old.b, 0.35f);
 
             Rect bar = new Rect(rect.x, rect.y + 2, 6, rect.height - 4);
             EditorGUI.DrawRect(bar, c);
@@ -589,28 +934,25 @@ public class RoadAuthoringEditor : Editor
             Rect content = new Rect(rect.x + 10, rect.y + 1, rect.width - 10, rect.height - 2);
 
             float btnW = 36;
-            float btnGap = 4;
+            float gap = 4;
 
             Rect delR = new Rect(content.xMax - btnW, content.y, btnW, content.height);
-            Rect dupR = new Rect(delR.x - btnGap - btnW, content.y, btnW, content.height);
+            Rect dupR = new Rect(delR.x - gap - btnW, content.y, btnW, content.height);
 
-            Rect labelR = new Rect(content.x, content.y, content.width - (btnW * 2 + btnGap * 2), content.height);
+            Rect labelR = new Rect(content.x, content.y, content.width - (btnW * 2 + gap * 2), content.height);
 
             string warn = nulls > 0 ? "  (!)" : "";
             EditorGUI.LabelField(labelR, $"{title}  [{dirs}]  ({nonNull}/{total}){warn}");
 
-            GUI.color = oldGui;
+            GUI.color = old;
 
             if (GUI.Button(dupR, "dup"))
             {
                 DuplicatePath((RoadAuthoring)target, index);
-                activePathIndex = Mathf.Clamp(movePathsProp.arraySize - 1, 0, Mathf.Max(0, movePathsProp.arraySize - 1));
-                if (pathsList != null) pathsList.index = activePathIndex;
-                RebuildNodesList();
-                Repaint();
+                ApplyAndExitGUI();
             }
 
-            if (DangerButton("del", GUI.skin.button, delR))
+            if (DangerButtonRect("del", delR))
             {
                 if (EditorUtility.DisplayDialog(
                     "delete path?",
@@ -619,10 +961,7 @@ public class RoadAuthoringEditor : Editor
                     "cancel"))
                 {
                     DeletePath((RoadAuthoring)target, index);
-                    activePathIndex = Mathf.Clamp(activePathIndex, 0, Mathf.Max(0, movePathsProp.arraySize - 1));
-                    if (pathsList != null) pathsList.index = activePathIndex;
-                    RebuildNodesList();
-                    Repaint();
+                    ApplyAndExitGUI();
                 }
             }
         };
@@ -631,21 +970,7 @@ public class RoadAuthoringEditor : Editor
             pathsList.index = 0;
     }
 
-    private bool MatchesSearch(string title, string dirs)
-    {
-        if (string.IsNullOrEmpty(pathSearch))
-            return true;
-
-        string s = pathSearch.Trim();
-        if (string.IsNullOrEmpty(s))
-            return true;
-
-        s = s.ToLowerInvariant();
-        return (title != null && title.ToLowerInvariant().Contains(s)) ||
-               (dirs != null && dirs.ToLowerInvariant().Contains(s));
-    }
-
-    // anchor: nodes-list-build
+    // anchor: nodes-list
     private void RebuildNodesList()
     {
         if (movePathsProp == null || movePathsProp.arraySize == 0)
@@ -673,19 +998,15 @@ public class RoadAuthoringEditor : Editor
             SceneView.RepaintAll();
         };
 
-        nodesList.onReorderCallbackWithDetails = (list, oldIndex, newIndex) =>
+        nodesList.onReorderCallback = list =>
         {
-            int sel = selectedNode[activePathIndex];
-            if (sel == oldIndex) sel = newIndex;
-            else if (sel > oldIndex && sel <= newIndex) sel--;
-            else if (sel < oldIndex && sel >= newIndex) sel++;
-            selectedNode[activePathIndex] = sel;
-
+            selectedNode[activePathIndex] = Mathf.Clamp(list.index, 0, Mathf.Max(0, nodesProp.arraySize - 1));
             MarkDirty((RoadAuthoring)target);
-
             Repaint();
             SceneView.RepaintAll();
         };
+
+        nodesList.elementHeight = 20f;
 
         nodesList.drawElementCallback = (rect, index, isActive, isFocused) =>
         {
@@ -694,17 +1015,18 @@ public class RoadAuthoringEditor : Editor
 
             Rect r = new Rect(rect.x, rect.y + 1, rect.width, rect.height - 2);
 
-            float btnW = 34;
             float pingW = 44;
             float delW = 44;
+            float plusW = 34;
+            float gap = 4;
 
             Rect delR = new Rect(r.xMax - delW, r.y, delW, r.height);
-            Rect pingR = new Rect(delR.x - 4 - pingW, r.y, pingW, r.height);
-            Rect plusR = new Rect(pingR.x - 4 - btnW, r.y, btnW, r.height);
-            Rect objR = new Rect(r.x, r.y, plusR.x - r.x - 4, r.height);
+            Rect pingR = new Rect(delR.x - gap - pingW, r.y, pingW, r.height);
+            Rect plusR = new Rect(pingR.x - gap - plusW, r.y, plusW, r.height);
+            Rect objR = new Rect(r.x, r.y, plusR.x - r.x - gap, r.height);
 
             int refCount = (t != null) ? CountTransformRefs(t) : 0;
-            string label = (refCount > 1) ? $"[{index}]  (refs:{refCount})" : $"[{index}]";
+            string label = (refCount > 1) ? $"[{index}] (refs:{refCount})" : $"[{index}]";
 
             EditorGUI.PropertyField(objR, elem, new GUIContent(label));
 
@@ -715,6 +1037,8 @@ public class RoadAuthoringEditor : Editor
                 SerializedProperty nameProp = pathProp.FindPropertyRelative("pathName");
                 AppendNewNodeAt((RoadAuthoring)target, activePathIndex, nameProp.stringValue, nodesProp, index);
                 RebuildNodesList();
+                SceneView.RepaintAll();
+                ApplyAndExitGUI();
             }
 
             if (GUI.Button(pingR, "ping"))
@@ -722,7 +1046,7 @@ public class RoadAuthoringEditor : Editor
 
             EditorGUI.EndDisabledGroup();
 
-            if (DangerButton("del", GUI.skin.button, delR))
+            if (DangerButtonRect("del", delR))
             {
                 Undo.RecordObject((RoadAuthoring)target, "delete move node ref");
                 RemoveArrayElementAt(nodesProp, index);
@@ -733,6 +1057,8 @@ public class RoadAuthoringEditor : Editor
 
                 MarkDirty((RoadAuthoring)target);
                 RebuildNodesList();
+                SceneView.RepaintAll();
+                ApplyAndExitGUI();
             }
         };
 
@@ -741,207 +1067,132 @@ public class RoadAuthoringEditor : Editor
     }
 
     // anchor: scene-gui
-    private void OnSceneGUI()
+    private void DuringSceneGUI(SceneView sv)
     {
         if (!sceneToolsEnabled)
-            return;
-
-        if (movePathsProp == null || movePathsProp.arraySize == 0)
             return;
 
         serializedObject.UpdateIfRequiredOrScript();
 
         RoadAuthoring road = (RoadAuthoring)target;
-        if (road == null)
+        if (road == null || movePathsProp == null)
             return;
 
-        Handles.zTest = UnityEngine.Rendering.CompareFunction.LessEqual;
-
-        if (sceneDrawAllPaths)
-        {
-            for (int p = 0; p < movePathsProp.arraySize; p++)
-                DrawPathInScene(p, p == activePathIndex);
-        }
-        else
-        {
-            DrawPathInScene(activePathIndex, true);
-        }
-    }
-
-    private void DrawPathInScene(int pathIndex, bool isActive)
-    {
-        SerializedProperty pathProp = movePathsProp.GetArrayElementAtIndex(pathIndex);
-
-        SerializedProperty useColorProp = pathProp.FindPropertyRelative("useCustomColor");
-        SerializedProperty colorProp = pathProp.FindPropertyRelative("gizmoColor");
-        SerializedProperty nodesProp = pathProp.FindPropertyRelative("moveNodeTransforms");
-
-        Color c = useColorProp.boolValue ? colorProp.colorValue : RoadAuthoring.ColorFromIndex(pathIndex);
-        c.a = 1f;
-
-        List<Vector3> pts = CollectNonNullPositions(nodesProp);
-        if (pts.Count == 0)
+        int pathCount = movePathsProp.arraySize;
+        if (pathCount == 0)
             return;
 
-        float width = isActive ? 4.0f : 2.0f;
+        if (drawGizmosProp != null && !drawGizmosProp.boolValue)
+            return;
 
-        Handles.color = new Color(c.r, c.g, c.b, isActive ? 0.95f : 0.4f);
+        int start = sceneDrawAllPaths ? 0 : Mathf.Clamp(activePathIndex, 0, pathCount - 1);
+        int end = sceneDrawAllPaths ? pathCount : start + 1;
 
-        if (pts.Count >= 2)
-            Handles.DrawAAPolyLine(width, pts.ToArray());
+        float alpha = (gizmoAlphaProp != null) ? gizmoAlphaProp.floatValue : 0.6f;
+        float tickLen = (gizmoForwardTickLengthProp != null) ? gizmoForwardTickLengthProp.floatValue : 0.75f;
+        float worldNodeRadius = (gizmoNodeSphereRadiusProp != null) ? gizmoNodeSphereRadiusProp.floatValue : 0.25f;
 
-        for (int i = 0; i < nodesProp.arraySize; i++)
+        Event e = Event.current;
+
+        if (sceneClickableNodes && e.type == EventType.Layout)
+            HandleUtility.AddDefaultControl(GUIUtility.GetControlID(FocusType.Passive));
+
+        bool wantClick = sceneClickableNodes && e.type == EventType.MouseDown && e.button == 0 && !e.alt;
+
+        float bestDist = 999999f;
+        int bestPath = -1;
+        int bestNode = -1;
+
+        for (int p = start; p < end; p++)
         {
-            Transform t = nodesProp.GetArrayElementAtIndex(i).objectReferenceValue as Transform;
-            if (t == null)
-                continue;
+            SerializedProperty pathProp = movePathsProp.GetArrayElementAtIndex(p);
+            SerializedProperty useColorProp = pathProp.FindPropertyRelative("useCustomColor");
+            SerializedProperty colorProp = pathProp.FindPropertyRelative("gizmoColor");
+            SerializedProperty nodesProp = pathProp.FindPropertyRelative("moveNodeTransforms");
 
-            bool isSel = (isActive && GetSelectedNodeIndex(activePathIndex, nodesProp.arraySize) == i);
+            Color c = (useColorProp != null && useColorProp.boolValue && colorProp != null) ? colorProp.colorValue : RoadAuthoring.ColorFromIndex(p);
+            c.a = Mathf.Clamp01(alpha);
 
-            float size = HandleUtility.GetHandleSize(t.position) * (isSel ? 0.10f : 0.075f);
+            Vector3 prevPos = Vector3.zero;
+            bool hasPrev = false;
 
-            Color dot = isSel ? Color.white : c;
-            dot.a = isActive ? 1f : 0.55f;
-
-            Handles.color = dot;
-
-            if (sceneClickableNodes)
+            for (int i = 0; i < nodesProp.arraySize; i++)
             {
-                if (Handles.Button(t.position, Quaternion.identity, size, size, Handles.SphereHandleCap))
+                Transform t = nodesProp.GetArrayElementAtIndex(i).objectReferenceValue as Transform;
+                if (t == null)
+                    continue;
+
+                Vector3 pos = t.position;
+                float size = HandleUtility.GetHandleSize(pos);
+                float radius = Mathf.Max(0.02f, worldNodeRadius) * size;
+
+                bool isSelected = (p == activePathIndex && i == GetSelectedNodeIndex(activePathIndex, nodesProp.arraySize));
+                Color drawC = isSelected ? Color.white : c;
+
+                Handles.color = drawC;
+                Handles.SphereHandleCap(0, pos, Quaternion.identity, radius, EventType.Repaint);
+
+                Handles.color = c;
+                Handles.DrawLine(pos, pos + (t.forward * tickLen));
+
+                if (hasPrev)
+                    Handles.DrawLine(prevPos, pos);
+
+                if (sceneLabels)
                 {
-                    activePathIndex = pathIndex;
-                    if (pathsList != null) pathsList.index = activePathIndex;
-
-                    selectedNode[activePathIndex] = i;
-                    Selection.activeObject = t.gameObject;
-
-                    RebuildNodesList();
-                    Repaint();
+                    Handles.color = new Color(1f, 1f, 1f, 0.9f);
+                    Handles.Label(pos + Vector3.up * (radius * 1.2f), $"{p}:{i}");
                 }
-            }
-            else
-            {
-                Handles.SphereHandleCap(0, t.position, Quaternion.identity, size, EventType.Repaint);
-            }
 
-            if (sceneLabels && isActive)
-            {
-                Handles.color = Color.white;
-                Handles.Label(t.position + Vector3.up * (size * 2.2f), $"[{i}]");
+                if (wantClick)
+                {
+                    float d = HandleUtility.DistanceToCircle(pos, radius);
+                    if (d < bestDist)
+                    {
+                        bestDist = d;
+                        bestPath = p;
+                        bestNode = i;
+                    }
+                }
+
+                prevPos = pos;
+                hasPrev = true;
             }
         }
-    }
 
-    private static List<Vector3> CollectNonNullPositions(SerializedProperty nodesProp)
-    {
-        List<Vector3> pts = new List<Vector3>(nodesProp.arraySize);
-        for (int i = 0; i < nodesProp.arraySize; i++)
+        if (wantClick && bestPath >= 0 && bestNode >= 0 && bestDist < 12f)
         {
-            Transform t = nodesProp.GetArrayElementAtIndex(i).objectReferenceValue as Transform;
+            activePathIndex = bestPath;
+            if (pathsList != null) pathsList.index = activePathIndex;
+
+            EnsureStateSize(movePathsProp.arraySize);
+
+            selectedNode[activePathIndex] = bestNode;
+            RebuildNodesList();
+
+            SerializedProperty pathProp = movePathsProp.GetArrayElementAtIndex(activePathIndex);
+            SerializedProperty nodesProp = pathProp.FindPropertyRelative("moveNodeTransforms");
+            Transform t = GetNodeAt(nodesProp, bestNode);
+
             if (t != null)
-                pts.Add(t.position);
+            {
+                Selection.activeObject = t.gameObject;
+                EditorGUIUtility.PingObject(t.gameObject);
+            }
+
+            e.Use();
+            Repaint();
         }
-        return pts;
-    }
-
-    // anchor: node-tools
-    private static void AutoOrientNodesAlongPath(RoadAuthoring road, SerializedProperty nodesProp)
-    {
-        List<Transform> list = new List<Transform>(nodesProp.arraySize);
-        for (int i = 0; i < nodesProp.arraySize; i++)
-        {
-            Transform t = nodesProp.GetArrayElementAtIndex(i).objectReferenceValue as Transform;
-            if (t != null) list.Add(t);
-        }
-
-        if (list.Count < 2)
-            return;
-
-        Undo.RecordObjects(list.ToArray(), "auto orient move nodes");
-
-        for (int i = 0; i < list.Count - 1; i++)
-        {
-            Transform a = list[i];
-            Transform b = list[i + 1];
-
-            Vector3 d = b.position - a.position;
-            if (d.sqrMagnitude < 1e-8f)
-                continue;
-
-            Vector3 up = a.up.sqrMagnitude > 1e-8f ? a.up : Vector3.up;
-            a.rotation = Quaternion.LookRotation(d.normalized, up);
-        }
-
-        MarkDirty(road);
-    }
-
-    private static void RenameNodes(RoadAuthoring road, int pathIndex, SerializedProperty nodesProp)
-    {
-        List<Object> dirty = new List<Object>();
-
-        for (int i = 0; i < nodesProp.arraySize; i++)
-        {
-            Transform t = nodesProp.GetArrayElementAtIndex(i).objectReferenceValue as Transform;
-            if (t == null)
-                continue;
-
-            dirty.Add(t.gameObject);
-        }
-
-        if (dirty.Count == 0)
-            return;
-
-        Undo.RecordObjects(dirty.ToArray(), "rename move nodes");
-
-        int n = 0;
-        for (int i = 0; i < nodesProp.arraySize; i++)
-        {
-            Transform t = nodesProp.GetArrayElementAtIndex(i).objectReferenceValue as Transform;
-            if (t == null)
-                continue;
-
-            t.gameObject.name = $"MoveNode_{pathIndex}_{n}";
-            n++;
-        }
-
-        MarkDirty(road);
-    }
-
-    private void TryDeleteSelectedNodeGameObject(RoadAuthoring road, SerializedProperty nodesProp, int index)
-    {
-        Transform t = GetNodeAt(nodesProp, index);
-        if (t == null)
-            return;
-
-        int refs = CountTransformRefs(t);
-
-        string msg = (refs > 1)
-            ? $"this node is referenced by {refs} paths/nodes. deleting the gameobject will break other references. delete anyway?"
-            : "delete the node gameobject? this cannot be undone (besides undo).";
-
-        if (!EditorUtility.DisplayDialog("delete node gameobject?", msg, "delete", "cancel"))
-            return;
-
-        Undo.RecordObject(road, "delete move node go");
-
-        RemoveArrayElementAt(nodesProp, index);
-
-        Undo.DestroyObjectImmediate(t.gameObject);
-
-        int curSel = selectedNode[activePathIndex];
-        if (curSel == index) selectedNode[activePathIndex] = -1;
-        else if (curSel > index) selectedNode[activePathIndex] = curSel - 1;
-
-        MarkDirty(road);
     }
 
     // anchor: path-ops
     private void AddNewPath(RoadAuthoring road)
     {
         Undo.RecordObject(road, "add move path");
-        movePathsProp.arraySize += 1;
 
+        movePathsProp.arraySize += 1;
         int idx = movePathsProp.arraySize - 1;
+
         EnsureStateSize(movePathsProp.arraySize);
 
         SerializedProperty pathProp = movePathsProp.GetArrayElementAtIndex(idx);
@@ -956,10 +1207,13 @@ public class RoadAuthoringEditor : Editor
         SerializedProperty nodesProp = pathProp.FindPropertyRelative("moveNodeTransforms");
         nodesProp.arraySize = 0;
 
-        selectedNode[idx] = -1;
-        moveTargetChoice[idx] = 0;
+        activePathIndex = idx;
+        if (pathsList != null) pathsList.index = activePathIndex;
 
         MarkDirty(road);
+
+        RebuildNodesList();
+        SceneView.RepaintAll();
     }
 
     private void DuplicatePath(RoadAuthoring road, int index)
@@ -985,10 +1239,13 @@ public class RoadAuthoringEditor : Editor
         for (int i = 0; i < srcNodes.arraySize; i++)
             dstNodes.GetArrayElementAtIndex(i).objectReferenceValue = srcNodes.GetArrayElementAtIndex(i).objectReferenceValue;
 
-        selectedNode[newIndex] = -1;
-        moveTargetChoice[newIndex] = 0;
+        activePathIndex = newIndex;
+        if (pathsList != null) pathsList.index = activePathIndex;
 
         MarkDirty(road);
+
+        RebuildNodesList();
+        SceneView.RepaintAll();
     }
 
     private void DeletePath(RoadAuthoring road, int index)
@@ -999,9 +1256,16 @@ public class RoadAuthoringEditor : Editor
         if (index >= 0 && index < selectedNode.Count) selectedNode.RemoveAt(index);
         if (index >= 0 && index < moveTargetChoice.Count) moveTargetChoice.RemoveAt(index);
 
+        activePathIndex = Mathf.Clamp(activePathIndex, 0, Mathf.Max(0, movePathsProp.arraySize - 1));
+        if (pathsList != null) pathsList.index = activePathIndex;
+
         MarkDirty(road);
+
+        RebuildNodesList();
+        SceneView.RepaintAll();
     }
 
+    // anchor: node-ops
     private void AppendNewNodeAt(RoadAuthoring road, int pathIndex, string pathName, SerializedProperty nodesProp, int afterIndex)
     {
         Undo.RecordObject(road, "append move node");
@@ -1038,6 +1302,7 @@ public class RoadAuthoringEditor : Editor
         }
 
         InsertObjectRef(nodesProp, insertIndex, nodeGo.transform);
+
         selectedNode[pathIndex] = insertIndex;
 
         MarkDirty(road);
@@ -1066,7 +1331,7 @@ public class RoadAuthoringEditor : Editor
         Undo.RecordObject(road, "move move node to path");
 
         Transform toContainer = EnsurePathContainer(road, toPathIndex, toNameProp.stringValue, toNodes);
-        t.SetParent(toContainer, true);
+        Undo.SetTransformParent(t, toContainer, "move move node to path");
 
         RemoveArrayElementAt(fromNodes, sel);
         InsertObjectRef(toNodes, toNodes.arraySize, t);
@@ -1074,8 +1339,13 @@ public class RoadAuthoringEditor : Editor
         selectedNode[fromPathIndex] = -1;
         selectedNode[toPathIndex] = toNodes.arraySize - 1;
 
+        activePathIndex = toPathIndex;
+        if (pathsList != null) pathsList.index = activePathIndex;
+
         MarkDirty(road);
+
         RebuildNodesList();
+        SceneView.RepaintAll();
     }
 
     private void CopySelectedNodeToPath(RoadAuthoring road, int fromPathIndex, int toPathIndex)
@@ -1110,10 +1380,157 @@ public class RoadAuthoringEditor : Editor
 
         selectedNode[toPathIndex] = toNodes.arraySize - 1;
 
+        activePathIndex = toPathIndex;
+        if (pathsList != null) pathsList.index = activePathIndex;
+
         MarkDirty(road);
+
+        RebuildNodesList();
+        SceneView.RepaintAll();
         Selection.activeGameObject = nodeGo;
     }
 
+    private static void ClearNulls(RoadAuthoring road, SerializedProperty nodesProp)
+    {
+        Undo.RecordObject(road, "clear null move nodes");
+
+        for (int i = nodesProp.arraySize - 1; i >= 0; i--)
+        {
+            if (nodesProp.GetArrayElementAtIndex(i).objectReferenceValue == null)
+                RemoveArrayElementAt(nodesProp, i);
+        }
+
+        MarkDirty(road);
+    }
+
+    private static void ReverseNodes(RoadAuthoring road, SerializedProperty nodesProp)
+    {
+        Undo.RecordObject(road, "reverse move nodes");
+
+        int n = nodesProp.arraySize;
+        for (int i = 0; i < n / 2; i++)
+        {
+            int j = n - 1 - i;
+            Object a = nodesProp.GetArrayElementAtIndex(i).objectReferenceValue;
+            Object b = nodesProp.GetArrayElementAtIndex(j).objectReferenceValue;
+            nodesProp.GetArrayElementAtIndex(i).objectReferenceValue = b;
+            nodesProp.GetArrayElementAtIndex(j).objectReferenceValue = a;
+        }
+
+        MarkDirty(road);
+    }
+
+    private static void RemoveLastNode(RoadAuthoring road, SerializedProperty nodesProp)
+    {
+        Undo.RecordObject(road, "remove last move node ref");
+
+        for (int i = nodesProp.arraySize - 1; i >= 0; i--)
+        {
+            if (nodesProp.GetArrayElementAtIndex(i).objectReferenceValue != null)
+            {
+                RemoveArrayElementAt(nodesProp, i);
+                MarkDirty(road);
+                return;
+            }
+        }
+    }
+
+    private static void AutoOrientNodesAlongPath(RoadAuthoring road, SerializedProperty nodesProp)
+    {
+        Undo.RecordObject(road, "auto orient move nodes");
+
+        Transform prev = null;
+        for (int i = 0; i < nodesProp.arraySize; i++)
+        {
+            Transform t = nodesProp.GetArrayElementAtIndex(i).objectReferenceValue as Transform;
+            if (t == null)
+                continue;
+
+            Undo.RecordObject(t, "auto orient move nodes");
+
+            Transform next = null;
+            for (int j = i + 1; j < nodesProp.arraySize; j++)
+            {
+                next = nodesProp.GetArrayElementAtIndex(j).objectReferenceValue as Transform;
+                if (next != null) break;
+            }
+
+            Vector3 fwd;
+            if (next != null)
+                fwd = (next.position - t.position);
+            else if (prev != null)
+                fwd = (t.position - prev.position);
+            else
+                fwd = road.transform.forward;
+
+            if (fwd.sqrMagnitude > 1e-8f)
+                t.rotation = Quaternion.LookRotation(fwd.normalized, road.transform.up);
+
+            prev = t;
+        }
+
+        MarkDirty(road);
+    }
+
+    private static void RenameNodes(RoadAuthoring road, int pathIndex, SerializedProperty nodesProp)
+    {
+        Undo.RecordObject(road, "rename move nodes");
+
+        int k = 0;
+        for (int i = 0; i < nodesProp.arraySize; i++)
+        {
+            Transform t = nodesProp.GetArrayElementAtIndex(i).objectReferenceValue as Transform;
+            if (t == null) continue;
+
+            Undo.RecordObject(t, "rename move nodes");
+            t.name = $"MoveNode_{pathIndex}_{k}";
+            k++;
+        }
+
+        MarkDirty(road);
+    }
+
+    private void TryDeleteSelectedNodeGameObject(RoadAuthoring road, SerializedProperty nodesProp, int index)
+    {
+        Transform t = GetNodeAt(nodesProp, index);
+        if (t == null)
+            return;
+
+        if (!EditorUtility.DisplayDialog(
+            "delete node gameobject?",
+            "this will remove references to this node from all paths, then delete the gameobject.",
+            "delete",
+            "cancel"))
+            return;
+
+        Undo.RecordObject(road, "delete move node gameobject");
+
+        RemoveTransformReferencesFromAllPaths(t);
+
+        Undo.DestroyObjectImmediate(t.gameObject);
+
+        selectedNode[activePathIndex] = -1;
+        MarkDirty(road);
+        RebuildNodesList();
+    }
+
+    private void RemoveTransformReferencesFromAllPaths(Transform t)
+    {
+        for (int p = 0; p < movePathsProp.arraySize; p++)
+        {
+            SerializedProperty pathProp = movePathsProp.GetArrayElementAtIndex(p);
+            SerializedProperty nodesProp = pathProp.FindPropertyRelative("moveNodeTransforms");
+
+            for (int i = nodesProp.arraySize - 1; i >= 0; i--)
+            {
+                Transform cur = nodesProp.GetArrayElementAtIndex(i).objectReferenceValue as Transform;
+                if (cur == t)
+                    RemoveArrayElementAt(nodesProp, i);
+            }
+        }
+    }
+
+    // anchor: mirror
     private void MirrorPath(RoadAuthoring road, int sourcePathIndex, MirrorAxis axis)
     {
         SerializedProperty srcPathProp = movePathsProp.GetArrayElementAtIndex(sourcePathIndex);
@@ -1190,14 +1607,13 @@ public class RoadAuthoringEditor : Editor
             created++;
         }
 
-        selectedNode[newPathIndex] = (created > 0) ? 0 : -1;
-        moveTargetChoice[newPathIndex] = 0;
+        activePathIndex = newPathIndex;
+        if (pathsList != null) pathsList.index = activePathIndex;
+
+        selectedNode[activePathIndex] = (created > 0) ? 0 : -1;
+        moveTargetChoice[activePathIndex] = 0;
 
         MarkDirty(road);
-
-        activePathIndex = newPathIndex;
-        if (pathsList != null)
-            pathsList.index = newPathIndex;
 
         RebuildNodesList();
         SceneView.RepaintAll();
@@ -1228,12 +1644,131 @@ public class RoadAuthoringEditor : Editor
         return Quaternion.LookRotation(forward, up);
     }
 
-    // anchor: utilities
-    private static bool DangerButton(string label, GUIStyle style, Rect rect)
+    // anchor: container
+    private static Transform EnsureMoveNodesRoot(RoadAuthoring road)
+    {
+        Transform root = road.transform.Find("MoveNodes");
+        if (root != null)
+            return root;
+
+        GameObject rootGo = new GameObject("MoveNodes");
+        Undo.RegisterCreatedObjectUndo(rootGo, "create move nodes root");
+        rootGo.transform.SetParent(road.transform);
+        rootGo.transform.localPosition = Vector3.zero;
+        rootGo.transform.localRotation = Quaternion.identity;
+        return rootGo.transform;
+    }
+
+    private static Transform TryGetExistingContainerFromNodes(Transform root, SerializedProperty nodesProp)
+    {
+        if (nodesProp == null || !nodesProp.isArray)
+            return null;
+
+        for (int i = 0; i < nodesProp.arraySize; i++)
+        {
+            Transform t = nodesProp.GetArrayElementAtIndex(i).objectReferenceValue as Transform;
+            if (t == null)
+                continue;
+
+            Transform cur = t;
+            while (cur != null && cur.parent != null)
+            {
+                if (cur.parent == root)
+                    return cur;
+
+                cur = cur.parent;
+            }
+        }
+
+        return null;
+    }
+
+    private static Transform EnsurePathContainer(RoadAuthoring road, int pathIndex, string pathName, SerializedProperty nodesProp)
+    {
+        Transform root = EnsureMoveNodesRoot(road);
+
+        Transform existing = TryGetExistingContainerFromNodes(root, nodesProp);
+        if (existing != null)
+            return existing;
+
+        string safeName = string.IsNullOrEmpty(pathName) ? $"path_{pathIndex}" : pathName;
+        safeName = SanitizeName(safeName);
+
+        string childName = $"Path_{pathIndex}_{safeName}";
+
+        Transform child = root.Find(childName);
+        if (child != null)
+            return child;
+
+        GameObject childGo = new GameObject(childName);
+        Undo.RegisterCreatedObjectUndo(childGo, "create path container");
+        childGo.transform.SetParent(root);
+        childGo.transform.localPosition = Vector3.zero;
+        childGo.transform.localRotation = Quaternion.identity;
+        return childGo.transform;
+    }
+
+    private static string SanitizeName(string s)
+    {
+        s = s.Replace("/", "_").Replace("\\", "_").Replace(":", "_").Replace("*", "_").Replace("?", "_").Replace("\"", "_").Replace("<", "_").Replace(">", "_").Replace("|", "_");
+        return s;
+    }
+
+    // anchor: focus
+    private static void FocusTransform(Transform t)
+    {
+        if (t == null) return;
+        Selection.activeObject = t.gameObject;
+        EditorGUIUtility.PingObject(t.gameObject);
+        SceneView.lastActiveSceneView?.FrameSelected();
+    }
+
+    private void FocusPathNodes(SerializedProperty nodesProp)
+    {
+        if (nodesProp == null || nodesProp.arraySize == 0)
+        {
+            Selection.activeObject = ((RoadAuthoring)target).gameObject;
+            SceneView.lastActiveSceneView?.FrameSelected();
+            return;
+        }
+
+        Transform last = GetLastNonNull(nodesProp);
+        if (last != null)
+            FocusTransform(last);
+        else
+        {
+            Selection.activeObject = ((RoadAuthoring)target).gameObject;
+            SceneView.lastActiveSceneView?.FrameSelected();
+        }
+    }
+
+    // anchor: search
+    private bool MatchesSearch(string title, string dirs)
+    {
+        if (string.IsNullOrEmpty(pathSearch))
+            return true;
+
+        string s = pathSearch.Trim();
+        if (string.IsNullOrEmpty(s))
+            return true;
+
+        s = s.ToLowerInvariant();
+
+        if (title != null && title.ToLowerInvariant().Contains(s))
+            return true;
+
+        if (dirs != null && dirs.ToLowerInvariant().Contains(s))
+            return true;
+
+        return false;
+    }
+
+    // anchor: misc
+    private static bool DangerButtonRect(string label, Rect rect)
     {
         Color old = GUI.backgroundColor;
         GUI.backgroundColor = new Color(1f, 0.45f, 0.45f, 1f);
-        bool pressed = GUI.Button(rect, label, style);
+        bool pressed = GUI.Button(rect, label);
         GUI.backgroundColor = old;
         return pressed;
     }
@@ -1280,6 +1815,65 @@ public class RoadAuthoringEditor : Editor
         return v;
     }
 
+    // anchor: array-delete (final, version-proof)
+    private static void RemoveArrayElementAt(SerializedProperty arrayProp, int index)
+    {
+        if (!arrayProp.isArray) return;
+        if (index < 0 || index >= arrayProp.arraySize) return;
+
+        int oldSize = arrayProp.arraySize;
+        arrayProp.DeleteArrayElementAtIndex(index);
+
+        if (arrayProp.arraySize == oldSize && index < arrayProp.arraySize)
+            arrayProp.DeleteArrayElementAtIndex(index);
+    }
+
+    private static Transform GetLastNonNull(SerializedProperty nodesProp)
+    {
+        for (int i = nodesProp.arraySize - 1; i >= 0; i--)
+        {
+            Transform t = nodesProp.GetArrayElementAtIndex(i).objectReferenceValue as Transform;
+            if (t != null) return t;
+        }
+        return null;
+    }
+
+    private static int CountNonNull(SerializedProperty nodesProp)
+    {
+        int c = 0;
+        for (int i = 0; i < nodesProp.arraySize; i++)
+            if (nodesProp.GetArrayElementAtIndex(i).objectReferenceValue != null) c++;
+        return c;
+    }
+
+    private static int CountNulls(SerializedProperty nodesProp)
+    {
+        int c = 0;
+        for (int i = 0; i < nodesProp.arraySize; i++)
+            if (nodesProp.GetArrayElementAtIndex(i).objectReferenceValue == null) c++;
+        return c;
+    }
+
+    private int CountTransformRefs(Transform t)
+    {
+        if (t == null || movePathsProp == null) return 0;
+
+        int c = 0;
+        for (int p = 0; p < movePathsProp.arraySize; p++)
+        {
+            SerializedProperty pathProp = movePathsProp.GetArrayElementAtIndex(p);
+            SerializedProperty nodesProp = pathProp.FindPropertyRelative("moveNodeTransforms");
+
+            for (int i = 0; i < nodesProp.arraySize; i++)
+            {
+                Transform cur = nodesProp.GetArrayElementAtIndex(i).objectReferenceValue as Transform;
+                if (cur == t) c++;
+            }
+        }
+
+        return c;
+    }
+
     private int[] GetOtherPathIndices(int current)
     {
         int n = movePathsProp.arraySize;
@@ -1315,176 +1909,6 @@ public class RoadAuthoringEditor : Editor
         return $"{i}: {name}";
     }
 
-    private static Transform EnsureMoveNodesRoot(RoadAuthoring road)
-    {
-        Transform root = road.transform.Find("MoveNodes");
-        if (root != null)
-            return root;
-
-        GameObject rootGo = new GameObject("MoveNodes");
-        Undo.RegisterCreatedObjectUndo(rootGo, "create move nodes root");
-        rootGo.transform.SetParent(road.transform);
-        rootGo.transform.localPosition = Vector3.zero;
-        rootGo.transform.localRotation = Quaternion.identity;
-        return rootGo.transform;
-    }
-
-    private static Transform TryGetExistingContainerFromNodes(Transform root, SerializedProperty nodesProp)
-    {
-        if (root == null || nodesProp == null || !nodesProp.isArray)
-            return null;
-
-        for (int i = 0; i < nodesProp.arraySize; i++)
-        {
-            Transform t = nodesProp.GetArrayElementAtIndex(i).objectReferenceValue as Transform;
-            if (t == null)
-                continue;
-
-            Transform cur = t.parent;
-            while (cur != null && cur != root)
-            {
-                if (cur.parent == root)
-                    return cur;
-
-                cur = cur.parent;
-            }
-        }
-
-        return null;
-    }
-
-    private static Transform EnsurePathContainer(RoadAuthoring road, int pathIndex, string pathName, SerializedProperty nodesProp)
-    {
-        Transform root = EnsureMoveNodesRoot(road);
-
-        Transform existing = TryGetExistingContainerFromNodes(root, nodesProp);
-        if (existing != null)
-            return existing;
-
-        string safeName = string.IsNullOrEmpty(pathName) ? $"path_{pathIndex}" : pathName;
-        safeName = safeName.Replace("/", "_").Replace("\\", "_").Replace(":", "_");
-        string childName = $"Path_{pathIndex}_{safeName}";
-
-        Transform child = root.Find(childName);
-        if (child != null)
-            return child;
-
-        GameObject childGo = new GameObject(childName);
-        Undo.RegisterCreatedObjectUndo(childGo, "create path container");
-        childGo.transform.SetParent(root);
-        childGo.transform.localPosition = Vector3.zero;
-        childGo.transform.localRotation = Quaternion.identity;
-        return childGo.transform;
-    }
-
-    private static void RemoveArrayElementAt(SerializedProperty arrayProp, int index)
-    {
-        if (arrayProp == null || !arrayProp.isArray)
-            return;
-
-        SerializedProperty elem = arrayProp.GetArrayElementAtIndex(index);
-        bool wasNonNullObjRef =
-            elem.propertyType == SerializedPropertyType.ObjectReference &&
-            elem.objectReferenceValue != null;
-
-        arrayProp.DeleteArrayElementAtIndex(index);
-
-        if (wasNonNullObjRef && index < arrayProp.arraySize)
-            arrayProp.DeleteArrayElementAtIndex(index);
-    }
-
-    private static Transform GetLastNonNull(SerializedProperty nodesProp)
-    {
-        for (int i = nodesProp.arraySize - 1; i >= 0; i--)
-        {
-            Transform t = nodesProp.GetArrayElementAtIndex(i).objectReferenceValue as Transform;
-            if (t != null) return t;
-        }
-        return null;
-    }
-
-    private static int CountNonNull(SerializedProperty nodesProp)
-    {
-        int c = 0;
-        for (int i = 0; i < nodesProp.arraySize; i++)
-            if (nodesProp.GetArrayElementAtIndex(i).objectReferenceValue != null) c++;
-        return c;
-    }
-
-    private static int CountNulls(SerializedProperty nodesProp)
-    {
-        int c = 0;
-        for (int i = 0; i < nodesProp.arraySize; i++)
-            if (nodesProp.GetArrayElementAtIndex(i).objectReferenceValue == null) c++;
-        return c;
-    }
-
-    private int CountTransformRefs(Transform t)
-    {
-        if (t == null)
-            return 0;
-
-        int c = 0;
-        for (int p = 0; p < movePathsProp.arraySize; p++)
-        {
-            SerializedProperty pathProp = movePathsProp.GetArrayElementAtIndex(p);
-            SerializedProperty nodesProp = pathProp.FindPropertyRelative("moveNodeTransforms");
-
-            for (int i = 0; i < nodesProp.arraySize; i++)
-            {
-                Transform cur = nodesProp.GetArrayElementAtIndex(i).objectReferenceValue as Transform;
-                if (cur == t) c++;
-            }
-        }
-
-        return c;
-    }
-
-    private static void ClearNulls(RoadAuthoring road, SerializedProperty nodesProp)
-    {
-        Undo.RecordObject(road, "clear null move nodes");
-
-        for (int i = nodesProp.arraySize - 1; i >= 0; i--)
-        {
-            if (nodesProp.GetArrayElementAtIndex(i).objectReferenceValue == null)
-                RemoveArrayElementAt(nodesProp, i);
-        }
-
-        MarkDirty(road);
-    }
-
-    private static void ReverseNodes(RoadAuthoring road, SerializedProperty nodesProp)
-    {
-        Undo.RecordObject(road, "reverse move nodes");
-
-        int n = nodesProp.arraySize;
-        for (int i = 0; i < n / 2; i++)
-        {
-            int j = n - 1 - i;
-            Object a = nodesProp.GetArrayElementAtIndex(i).objectReferenceValue;
-            Object b = nodesProp.GetArrayElementAtIndex(j).objectReferenceValue;
-            nodesProp.GetArrayElementAtIndex(i).objectReferenceValue = b;
-            nodesProp.GetArrayElementAtIndex(j).objectReferenceValue = a;
-        }
-
-        MarkDirty(road);
-    }
-
-    private static void FocusTransform(Transform t)
-    {
-        if (t == null) return;
-        Selection.activeObject = t.gameObject;
-        EditorGUIUtility.PingObject(t.gameObject);
-        SceneView.lastActiveSceneView?.FrameSelected();
-    }
-
-    private static void FocusPathNodes(SerializedProperty nodesProp)
-    {
-        Transform t = GetLastNonNull(nodesProp);
-        if (t != null)
-            FocusTransform(t);
-    }
-
     private void EnsureStateSize(int pathCount)
     {
         while (selectedNode.Count < pathCount) selectedNode.Add(-1);
@@ -1492,17 +1916,6 @@ public class RoadAuthoringEditor : Editor
 
         while (selectedNode.Count > pathCount) selectedNode.RemoveAt(selectedNode.Count - 1);
         while (moveTargetChoice.Count > pathCount) moveTargetChoice.RemoveAt(moveTargetChoice.Count - 1);
-    }
-
-    private static void MoveListElement<T>(List<T> list, int from, int to)
-    {
-        if (from == to) return;
-        if (from < 0 || from >= list.Count) return;
-        if (to < 0 || to >= list.Count) return;
-
-        T v = list[from];
-        list.RemoveAt(from);
-        list.Insert(to, v);
     }
 
     private void EnsureStyles()
@@ -1538,6 +1951,12 @@ public class RoadAuthoringEditor : Editor
         PrefabUtility.RecordPrefabInstancePropertyModifications(road);
         EditorUtility.SetDirty(road);
         EditorSceneManager.MarkSceneDirty(road.gameObject.scene);
+    }
+
+    private void ApplyAndExitGUI()
+    {
+        serializedObject.ApplyModifiedProperties();
+        GUIUtility.ExitGUI();
     }
 }
 #endif
