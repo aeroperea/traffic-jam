@@ -9,6 +9,9 @@ using Unity.Transforms;
 public static class CurbParking
 {
     public const float Offset = 3.07f;
+    // The widened layout caps moving traffic at 2.45 m. A 2.15 m
+    // parked car fits between that envelope and the 7.1 m curb.
+    public const float PocketRoadOffset = 2.56f;
 
     public static float ScaleFor(in TrafficPrefab model)
     {
@@ -171,7 +174,7 @@ public partial struct VehicleSpawnSystem : ISystem
                 demand.NextEntrance = (demand.NextEntrance + 1) % count;
                 bool validStart = (uint)start < (uint)graph.Lanes.Length;
                 uint id = demand.LastId == uint.MaxValue ? 1 : demand.LastId + 1;
-                if (curb && validStart && (Bumpers.ContainsKey(start) || Bumpers.ContainsKey(~start))) continue;
+                if (curb && validStart && Reserved(ref graph, start)) continue;
                 // Count successful departures on this approach only, independent of other queues.
                 bool onApproach = !curb && hasLoop && start == graph.LoopEntrance;
                 bool viaLoop = onApproach && demand.LoopApproachCount % (uint)LoopEvery == 0;
@@ -232,7 +235,7 @@ public partial struct VehicleSpawnSystem : ISystem
             {
                 if ((uint)demand.NextInterior >= (uint)Starts.Length) demand.NextInterior = 0;
                 var slot = Starts[demand.NextInterior++];
-                if (Bumpers.ContainsKey(slot.Lane) || Bumpers.ContainsKey(~slot.Lane) ||
+                if (Reserved(ref graph, slot.Lane) ||
                     (bookings && HasPickup(gates, boundaries, slot.Lane))) continue;
                 uint id = demand.LastId == uint.MaxValue ? 1 : demand.LastId + 1;
                 if (!TryModel(prefabs, id, Entity.Null, out var prefab, out float scale, compact: true)) break;
@@ -322,6 +325,15 @@ public partial struct VehicleSpawnSystem : ISystem
             return true;
         }
 
+        // Both arms of a fork share the upstream pavement. Include traffic
+        // already committed to the other arm when reserving curb departures.
+        bool Reserved(ref RoadGraph graph, int lane)
+        {
+            if (Bumpers.ContainsKey(lane) || Bumpers.ContainsKey(~lane)) return true;
+            int sibling = graph.Sibling(lane);
+            return sibling >= 0 && (Bumpers.ContainsKey(sibling) || Bumpers.ContainsKey(~sibling));
+        }
+
         // One reverse breadth-first search per graph, seeded with all valid
         // exits. The router still chooses the actual trip using live costs.
         void BuildStarts(ref RoadGraph graph)
@@ -378,7 +390,7 @@ public partial struct VehicleSpawnSystem : ISystem
             for (int id = 0; id < count; ++id)
             {
                 int end = exits[id] - 1;
-                if (end < 0 || end == id || reserved[id] != 0) continue;
+                if (end < 0 || end == id || reserved[id] != 0 || graph.IsPocket(id)) continue;
                 var lane = graph.Lanes[id];
                 if (graph.Roads[lane.RoadIndex].Type != RoadAuthoring.RoadType.Straight ||
                     lane.SampleCount < 2 || lane.FirstSample < 0 ||
@@ -410,6 +422,13 @@ public partial struct VehicleSpawnSystem : ISystem
             {
                 prefab = prefabs[(first + n) % prefabs.Length];
                 scale = bay != Entity.Null || (compact && n < prefabs.Length) ? CurbParking.ScaleFor(prefab) : 1f;
+                // Keep the rendered vehicle and its footprint inside the city
+                // approach, including the sweep through the 10 m taper.
+                if (Graph.Value.TurnBranches.Length != 0)
+                {
+                    scale = math.min(scale, math.min(2.45f / prefab.Width, 6.6f / prefab.Length));
+                    if (scale < 0.65f) continue;
+                }
                 if (scale > 0f && prefab.Value != Entity.Null && Entities.Exists(prefab.Value)) return true;
             }
             return false;
@@ -560,7 +579,8 @@ public partial struct VehicleRetirementSystem : ISystem
                 {
                     var lane = Graph.Value.Lanes[trip.DestinationLane];
                     VehiclePose.Sample(ref Graph.Value, trip.DestinationLane, lane.Length * 0.5f, out var pos, out var rot);
-                    pos += math.mul(rot, new float3(CurbParking.Offset, 0, 0));
+                    float offset = Graph.Value.TurnBranches.Length == 0 ? CurbParking.Offset : CurbParking.PocketRoadOffset;
+                    pos += math.mul(rot, new float3(offset, 0, 0));
                     Commands.SetComponent(key, entity, LocalTransform.FromPositionRotationScale(pos, rot, transform.Scale));
                     // One archetype transition removes all driving data, including the route allocation.
                     Commands.RemoveComponent(key, entity, Driving);

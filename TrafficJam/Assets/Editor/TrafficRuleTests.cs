@@ -12,7 +12,7 @@ public class TrafficRuleTests
     };
 
     [Test]
-    public void SignalHoldsEntryAndDelaysOpposingGreenUntilRearClears()
+    public void SignalHoldsEntryThenTimesYellowAndAllRedEvenWhenTheExitIsSlow()
     {
         var signal = new JunctionSignal();
         signal.Advance(1, Settings, entering: true, occupied: true);
@@ -22,11 +22,70 @@ public class TrafficRuleTests
         Assert.AreEqual(SignalPhase.NorthSouthYellow, signal.Phase);
         Assert.IsFalse(signal.Allows(RoadDirection.South));
         signal.Advance(1, Settings, false, true);
-        signal.Advance(1, Settings, false, true);
         Assert.AreEqual(SignalPhase.AllRedToEastWest, signal.Phase);
-        signal.Advance(1, Settings, false, false);
+        signal.Advance(1, Settings, false, true);
         Assert.IsTrue(signal.Allows(RoadDirection.West));
         Assert.IsFalse(signal.Allows(RoadDirection.South));
+    }
+
+    [Test]
+    public void AllRedLastsSixtyFixedStepsEvenWithASlowWalker()
+    {
+        var signal = new JunctionSignal { WalkOccupied = true };
+        signal.Advance(1, Settings, false, false);
+        signal.Advance(1, Settings, false, false);
+        for (int step = 0; step < 60; ++step)
+        {
+            Assert.AreEqual(SignalPhase.AllRedToEastWest, signal.Phase);
+            signal.Advance(1f / 60f, Settings, false, false);
+        }
+        Assert.AreEqual(SignalPhase.EastWestGreen, signal.Phase);
+        Assert.IsTrue(signal.WalkOccupied);
+    }
+
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    [TestCase(true, true)]
+    public void NewGreenWaitsForConflictingTruckRearOrOccupiedCrosswalk(bool truck, bool walker)
+    {
+        using var blob = BuildGraph();
+        using var world = new World("Timed clearance");
+        var em = world.EntityManager;
+        var system = world.CreateSystem<VehicleTrafficSystem>();
+        var junction = AddNetwork(em, blob);
+        var signal = em.GetComponentData<JunctionSignal>(junction);
+        if (walker) signal.OccupiedArms = 1 << (int)RoadDirection.East;
+        em.SetComponentData(junction, signal);
+        Entity clearing = Entity.Null;
+        if (truck)
+        {
+            clearing = AddVehicle(em, 1, 15, 0, 0, 1, 2);
+            em.SetComponentData(clearing, new VehicleState { LaneId = 2, RouteIndex = 2, Distance = 7.4f });
+        }
+        var waiting = AddVehicle(em, 2, 4, 18, 4, 5, 6);
+        foreach (var phase in new[] { SignalPhase.NorthSouthYellow, SignalPhase.AllRedToEastWest, SignalPhase.EastWestGreen })
+        {
+            world.SetTime(new Unity.Core.TimeData(world.Time.ElapsedTime + 1, 1));
+            system.Update(world.Unmanaged);
+            signal = em.GetComponentData<JunctionSignal>(junction);
+            Assert.AreEqual(phase, signal.Phase);
+            Assert.AreEqual(truck, signal.HasGrant(1));
+            Assert.IsFalse(signal.HasGrant(2));
+            Assert.AreEqual(0, em.GetComponentData<VehicleMotionLimit>(waiting).MaxAdvance);
+        }
+        if (truck)
+            em.SetComponentData(clearing, new VehicleState { LaneId = 2, RouteIndex = 2, Distance = 7.6f });
+        world.SetTime(new Unity.Core.TimeData(3.125, 0.125f));
+        system.Update(world.Unmanaged);
+        signal = em.GetComponentData<JunctionSignal>(junction);
+        Assert.IsFalse(signal.HasGrant(1));
+        Assert.AreEqual(!walker, signal.HasGrant(2));
+        signal.OccupiedArms = 0;
+        em.SetComponentData(junction, signal);
+        world.SetTime(new Unity.Core.TimeData(3.25, 0.125f));
+        system.Update(world.Unmanaged);
+        Assert.IsTrue(em.GetComponentData<JunctionSignal>(junction).HasGrant(2));
+        Assert.Greater(em.GetComponentData<VehicleMotionLimit>(waiting).MaxAdvance, 0f);
     }
 
     [Test]

@@ -611,6 +611,30 @@ PrefabInstance:
       propertyPath: m_Name
       value: Three Way Junction (240, 120)
       objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -9.800004
+      objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: -2.1000051
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -2.0999978
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: 9.800004
+      objectReference: {fileID: 0}
     - target: {fileID: 8281407312347945965, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
       propertyPath: m_LocalPosition.x
       value: 240
@@ -731,6 +755,18 @@ PrefabInstance:
     serializedVersion: 3
     m_TransformParent: {fileID: 1169744069}
     m_Modifications:
+    - target: {fileID: 488955499584973640, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 488955499584973640, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: 9.800003
+      objectReference: {fileID: 0}
+    - target: {fileID: 488955499584973640, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: 2.0999985
+      objectReference: {fileID: 0}
     - target: {fileID: 1175835048915927508, guid: be537477a5903de42a97e38c6df9e361, type: 3}
       propertyPath: m_Name
       value: Four Way Junction (120, 120)
@@ -778,6 +814,30 @@ PrefabInstance:
     - target: {fileID: 3340856621064090442, guid: be537477a5903de42a97e38c6df9e361, type: 3}
       propertyPath: startOffsetSeconds
       value: 4
+      objectReference: {fileID: 0}
+    - target: {fileID: 5119346958555650467, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 5119346958555650467, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -9.800003
+      objectReference: {fileID: 0}
+    - target: {fileID: 5119346958555650467, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: -2.0999985
+      objectReference: {fileID: 0}
+    - target: {fileID: 8956214056649216932, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 8956214056649216932, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: 2.0999985
+      objectReference: {fileID: 0}
+    - target: {fileID: 8956214056649216932, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: -9.800003
       objectReference: {fileID: 0}
     m_RemovedComponents: []
     m_RemovedGameObjects: []
@@ -929,6 +989,26 @@ PrefabInstance:
       propertyPath: m_Name
       value: Three Way Junction (240, 60)
       objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: -2.1000051
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -2.0999978
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: 9.800004
+      objectReference: {fileID: 0}
     - target: {fileID: 8281407312347945965, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
       propertyPath: m_LocalPosition.x
       value: 240
@@ -990,6 +1070,30 @@ PrefabInstance:
     - target: {fileID: 5022821684472650443, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
       propertyPath: m_Name
       value: Three Way Junction (180, 120)
+      objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -9.800003
+      objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: -2.0999994
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -2.100007
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: 9.800003
       objectReference: {fileID: 0}
     - target: {fileID: 8281407312347945965, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
       propertyPath: m_LocalPosition.x
@@ -1367,6 +1471,30 @@ PrefabInstance:
       propertyPath: m_Name
       value: Three Way Junction (60, 120)
       objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -9.800003
+      objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: -2.0999994
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -2.0999994
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: 9.800003
+      objectReference: {fileID: 0}
     - target: {fileID: 8281407312347945965, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
       propertyPath: m_LocalPosition.x
       value: 60
@@ -1428,6 +1556,18 @@ PrefabInstance:
     - target: {fileID: 5022821684472650443, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
       propertyPath: m_Name
       value: Three Way Junction (240, 160)
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -2.1000054
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: 9.800004
       objectReference: {fileID: 0}
     - target: {fileID: 8281407312347945965, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
       propertyPath: m_LocalPosition.x
@@ -1588,6 +1728,26 @@ PrefabInstance:
       propertyPath: m_Name
       value: Three Way Junction (180, 0)
       objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -9.800003
+      objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: -2.1000006
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -2.100006
+      objectReference: {fileID: 0}
     - target: {fileID: 8281407312347945965, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
       propertyPath: m_LocalPosition.x
       value: 180
@@ -1677,6 +1837,18 @@ PrefabInstance:
     serializedVersion: 3
     m_TransformParent: {fileID: 1169744069}
     m_Modifications:
+    - target: {fileID: 488955499584973640, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 488955499584973640, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: 9.800003
+      objectReference: {fileID: 0}
+    - target: {fileID: 488955499584973640, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: 2.0999985
+      objectReference: {fileID: 0}
     - target: {fileID: 1175835048915927508, guid: be537477a5903de42a97e38c6df9e361, type: 3}
       propertyPath: m_Name
       value: Four Way Junction (60, 60)
@@ -1721,9 +1893,45 @@ PrefabInstance:
       propertyPath: m_LocalEulerAnglesHint.z
       value: 0
       objectReference: {fileID: 0}
+    - target: {fileID: 1803889009385013303, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 1803889009385013303, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -2.0999985
+      objectReference: {fileID: 0}
+    - target: {fileID: 1803889009385013303, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: 9.800003
+      objectReference: {fileID: 0}
     - target: {fileID: 3340856621064090442, guid: be537477a5903de42a97e38c6df9e361, type: 3}
       propertyPath: startOffsetSeconds
       value: 3
+      objectReference: {fileID: 0}
+    - target: {fileID: 5119346958555650467, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 5119346958555650467, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -9.799999
+      objectReference: {fileID: 0}
+    - target: {fileID: 5119346958555650467, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: -2.0999985
+      objectReference: {fileID: 0}
+    - target: {fileID: 8956214056649216932, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 8956214056649216932, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: 2.0999985
+      objectReference: {fileID: 0}
+    - target: {fileID: 8956214056649216932, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: -9.799999
       objectReference: {fileID: 0}
     m_RemovedComponents: []
     m_RemovedGameObjects: []
@@ -1847,6 +2055,18 @@ PrefabInstance:
     serializedVersion: 3
     m_TransformParent: {fileID: 1169744069}
     m_Modifications:
+    - target: {fileID: 488955499584973640, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 488955499584973640, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: 9.800003
+      objectReference: {fileID: 0}
+    - target: {fileID: 488955499584973640, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: 2.100006
+      objectReference: {fileID: 0}
     - target: {fileID: 1175835048915927508, guid: be537477a5903de42a97e38c6df9e361, type: 3}
       propertyPath: m_Name
       value: Four Way Junction (120, 160)
@@ -1891,9 +2111,33 @@ PrefabInstance:
       propertyPath: m_LocalEulerAnglesHint.z
       value: 0
       objectReference: {fileID: 0}
+    - target: {fileID: 1803889009385013303, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 1803889009385013303, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -2.0999985
+      objectReference: {fileID: 0}
+    - target: {fileID: 1803889009385013303, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: 9.800003
+      objectReference: {fileID: 0}
     - target: {fileID: 3340856621064090442, guid: be537477a5903de42a97e38c6df9e361, type: 3}
       propertyPath: startOffsetSeconds
       value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: 5119346958555650467, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 5119346958555650467, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -9.800003
+      objectReference: {fileID: 0}
+    - target: {fileID: 5119346958555650467, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: -2.100006
       objectReference: {fileID: 0}
     m_RemovedComponents: []
     m_RemovedGameObjects: []
@@ -2048,6 +2292,18 @@ PrefabInstance:
     serializedVersion: 3
     m_TransformParent: {fileID: 1169744069}
     m_Modifications:
+    - target: {fileID: 488955499584973640, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 488955499584973640, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: 9.800003
+      objectReference: {fileID: 0}
+    - target: {fileID: 488955499584973640, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: 2.0999985
+      objectReference: {fileID: 0}
     - target: {fileID: 1175835048915927508, guid: be537477a5903de42a97e38c6df9e361, type: 3}
       propertyPath: m_Name
       value: Four Way Junction (180, 60)
@@ -2092,9 +2348,45 @@ PrefabInstance:
       propertyPath: m_LocalEulerAnglesHint.z
       value: 0
       objectReference: {fileID: 0}
+    - target: {fileID: 1803889009385013303, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 1803889009385013303, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -2.100006
+      objectReference: {fileID: 0}
+    - target: {fileID: 1803889009385013303, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: 9.800003
+      objectReference: {fileID: 0}
     - target: {fileID: 3340856621064090442, guid: be537477a5903de42a97e38c6df9e361, type: 3}
       propertyPath: startOffsetSeconds
       value: 1
+      objectReference: {fileID: 0}
+    - target: {fileID: 5119346958555650467, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 5119346958555650467, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -9.800003
+      objectReference: {fileID: 0}
+    - target: {fileID: 5119346958555650467, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: -2.0999985
+      objectReference: {fileID: 0}
+    - target: {fileID: 8956214056649216932, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 8956214056649216932, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: 2.100006
+      objectReference: {fileID: 0}
+    - target: {fileID: 8956214056649216932, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: -9.799999
       objectReference: {fileID: 0}
     m_RemovedComponents: []
     m_RemovedGameObjects: []
@@ -3623,6 +3915,18 @@ PrefabInstance:
       propertyPath: m_Name
       value: Three Way Junction (0, 120)
       objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -2.0999997
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: 9.800001
+      objectReference: {fileID: 0}
     - target: {fileID: 8281407312347945965, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
       propertyPath: m_LocalPosition.x
       value: 0
@@ -4182,6 +4486,7 @@ MonoBehaviour:
   m_Name: 
   m_EditorClassIdentifier: Assembly-CSharp::RoadNetworkAuthoring
   connectionTolerance: 0.05
+  turnPockets: 1
   loopStart: {fileID: 980535496}
   loopDirection: 1
 --- !u!4 &1169744069
@@ -4327,10 +4632,10 @@ MonoBehaviour:
   braking: 6
   vehicleLength: 5.5
   minGap: 1.8
-  greenSeconds: 19
+  greenSeconds: 20
   yellowSeconds: 2
   clearanceSeconds: 1
-  walkSeconds: 19
+  walkSeconds: 6
   allowRightOnRed: 1
 --- !u!114 &1169744071
 MonoBehaviour:
@@ -4600,6 +4905,22 @@ PrefabInstance:
     serializedVersion: 3
     m_TransformParent: {fileID: 1169744069}
     m_Modifications:
+    - target: {fileID: 488955499584973640, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 488955499584973640, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: 9.800003
+      objectReference: {fileID: 0}
+    - target: {fileID: 488955499584973640, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.y
+      value: 0.061999943
+      objectReference: {fileID: 0}
+    - target: {fileID: 488955499584973640, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: 2.0999985
+      objectReference: {fileID: 0}
     - target: {fileID: 1175835048915927508, guid: be537477a5903de42a97e38c6df9e361, type: 3}
       propertyPath: m_Name
       value: Road Intersection_01 (1)
@@ -4643,6 +4964,46 @@ PrefabInstance:
     - target: {fileID: 1478369758330189427, guid: be537477a5903de42a97e38c6df9e361, type: 3}
       propertyPath: m_LocalEulerAnglesHint.z
       value: 0
+      objectReference: {fileID: 0}
+    - target: {fileID: 1803889009385013303, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 1803889009385013303, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -2.0999985
+      objectReference: {fileID: 0}
+    - target: {fileID: 1803889009385013303, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: 9.800003
+      objectReference: {fileID: 0}
+    - target: {fileID: 5119346958555650467, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 5119346958555650467, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -9.800003
+      objectReference: {fileID: 0}
+    - target: {fileID: 5119346958555650467, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.y
+      value: 0.062000055
+      objectReference: {fileID: 0}
+    - target: {fileID: 5119346958555650467, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: -2.0999985
+      objectReference: {fileID: 0}
+    - target: {fileID: 8956214056649216932, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 8956214056649216932, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: 2.0999985
+      objectReference: {fileID: 0}
+    - target: {fileID: 8956214056649216932, guid: be537477a5903de42a97e38c6df9e361, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: -9.799999
       objectReference: {fileID: 0}
     m_RemovedComponents: []
     m_RemovedGameObjects: []
@@ -4991,6 +5352,26 @@ PrefabInstance:
       propertyPath: m_Name
       value: Three Way Junction (120, 0)
       objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -9.800003
+      objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: -2.1000006
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -2.0999985
+      objectReference: {fileID: 0}
     - target: {fileID: 8281407312347945965, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
       propertyPath: m_LocalPosition.x
       value: 120
@@ -5211,6 +5592,26 @@ PrefabInstance:
     - target: {fileID: 5022821684472650443, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
       propertyPath: m_Name
       value: Three Way Junction (60, 0)
+      objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -9.799999
+      objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: -2.1000006
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -2.0999985
       objectReference: {fileID: 0}
     - target: {fileID: 8281407312347945965, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
       propertyPath: m_LocalPosition.x
@@ -6395,6 +6796,30 @@ PrefabInstance:
       propertyPath: m_Name
       value: Three Way Junction (0, 160)
       objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -9.800004
+      objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: -2.1000013
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -2.1000073
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: 9.799998
+      objectReference: {fileID: 0}
     - target: {fileID: 8281407312347945965, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
       propertyPath: m_LocalPosition.x
       value: 0
@@ -6708,6 +7133,30 @@ PrefabInstance:
     - target: {fileID: 5022821684472650443, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
       propertyPath: m_Name
       value: Three Way Junction (0, 60)
+      objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -9.800004
+      objectReference: {fileID: 0}
+    - target: {fileID: 6303435182637923394, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: -2.1000013
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalScale.x
+      value: 7.3
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.x
+      value: -2.0999997
+      objectReference: {fileID: 0}
+    - target: {fileID: 7394756353825304899, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
+      propertyPath: m_LocalPosition.z
+      value: 9.800001
       objectReference: {fileID: 0}
     - target: {fileID: 8281407312347945965, guid: 463596e408210fb4fa356730b1e5c489, type: 3}
       propertyPath: m_LocalPosition.x

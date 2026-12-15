@@ -99,6 +99,10 @@ public static class RoadGraphBuilder
             lanes[i] = lane;
         }
 
+        int[] branches = network && network.turnPockets
+            ? TurnPocketBaker.Expand(tiles, ref lanes, ref samples, ref successors)
+            : null;
+
         // Boundary lanes are static. Discover them once instead of scanning the
         // entire graph for each new trip.
         var incoming = new bool[lanes.Count];
@@ -119,6 +123,7 @@ public static class RoadGraphBuilder
         builder.Construct(ref graph.Successors, successors.ToArray());
         builder.Construct(ref graph.Entrances, starts.ToArray());
         builder.Construct(ref graph.Exits, exits.ToArray());
+        if (branches != null) builder.Construct(ref graph.TurnBranches, branches);
         var changes = LaneChangeBaker.FindLinks(tiles, lanes, samples);
         if (changes.Length > 0) builder.Construct(ref graph.LaneChanges, changes);
         graph.LoopEntrance = graph.LoopExit = -1;
@@ -127,7 +132,7 @@ public static class RoadGraphBuilder
             int tile = roads.IndexOf(network.loopStart);
             if (tile < 0 || tiles[tile].Type != RoadAuthoring.RoadType.Straight)
                 throw new InvalidOperationException("Choose an active straight in this network as the loop start.");
-            int[] loop = TraceBlock(tile, network.loopDirection, tiles, lanes, successors, starts,
+            int[] loop = TraceBlock(tile, network.loopDirection, tiles, lanes, successors, starts, branches,
                 out graph.LoopEntrance, out graph.LoopExit);
             builder.Construct(ref graph.ClockwiseLoop, loop);
         }
@@ -137,7 +142,7 @@ public static class RoadGraphBuilder
     // Trace from the authored lane by topology. Nothing in the runtime relies on
     // road names, grid spacing, scene coordinates or the order of prefab children.
     static int[] TraceBlock(int tile, RoadDirection heading, RoadTile[] tiles, List<RoadLane> lanes,
-        List<int> links, List<int> entrances, out int feeder, out int exit)
+        List<int> links, List<int> entrances, int[] branches, out int feeder, out int exit)
     {
         int start = lanes.FindIndex(lane => lane.RoadIndex == tile &&
             DirectionByteCodec.TryUnpack(lane.DirectionKey, out var to, out _) && to == heading);
@@ -150,6 +155,9 @@ public static class RoadGraphBuilder
             for (int i = 0; i < lane.SuccessorCount; ++i)
             {
                 int candidate = links[lane.FirstSuccessor + i];
+                // A left pocket shares its sibling's street heading but cannot
+                // continue straight or take the circuit's right turn.
+                if (branches != null && branches[candidate] < 0) continue;
                 var movement = lanes[candidate];
                 DirectionByteCodec.TryUnpack(movement.DirectionKey, out var to, out var from);
                 bool turn = turnRight && tiles[movement.RoadIndex].Type == RoadAuthoring.RoadType.Intersection;

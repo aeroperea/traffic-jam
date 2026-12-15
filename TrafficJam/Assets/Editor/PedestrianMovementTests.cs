@@ -14,7 +14,7 @@ public class PedestrianMovementTests
     BlobAssetReference<PedestrianGraph> graph;
 
     [Test]
-    public void WalkRunsWithParallelGreenAndClearsBeforeTheOtherGreen()
+    public void WalkRunsWithParallelGreenAndKeepsItsProtectionDuringTheNextGreen()
     {
         var settings = new TrafficSettings { GreenSeconds = 2, YellowSeconds = 1, ClearanceSeconds = 1, WalkSeconds = 1 };
         var signal = new JunctionSignal { WalkRequested = true };
@@ -27,14 +27,57 @@ public class PedestrianMovementTests
         Assert.IsFalse(signal.WalkOpen);
         Assert.IsTrue(signal.PedestriansActive);
         signal.Advance(1f, settings, false, false);
-        signal.Advance(5f, settings, false, false);
-        Assert.AreEqual(SignalPhase.AllRedToEastWest, signal.Phase, "Wait for the slowest walker.");
-        signal.WalkOccupied = false;
-        signal.Advance(0.1f, settings, false, true);
-        Assert.IsFalse(signal.WalkOpen, "A truck is still clearing.");
-        signal.Advance(0.1f, settings, false, false);
+        Assert.AreEqual(SignalPhase.AllRedToEastWest, signal.Phase);
+        signal.Advance(0.75f, settings, false, false);
+        Assert.AreEqual(SignalPhase.AllRedToEastWest, signal.Phase);
+        signal.Advance(0.25f, settings, false, false);
         Assert.AreEqual(LightState.Green, signal.EastWest);
         Assert.AreEqual(JunctionSignal.NorthSouthArms, signal.OpenArms);
+        Assert.AreNotEqual(0, signal.ProtectedArms & (1 << (int)RoadDirection.East));
+        signal.WalkOccupied = false;
+        Assert.AreEqual(0, signal.ProtectedArms & (1 << (int)RoadDirection.East));
+    }
+
+    [Test]
+    public void LongCrossingDefersLateEntryButSlowWalkersCanStartOnFreshGreen()
+    {
+        var settings = new TrafficSettings { GreenSeconds = 10, YellowSeconds = 1, ClearanceSeconds = 1, WalkSeconds = 8 };
+        em.SetComponentData(em.CreateEntity(typeof(TrafficSettings)), settings);
+        var walker = Walker(1);
+        em.SetComponentData(walker, new PedestrianState { Node = 1, Speed = 1 });
+        var light = Signal(23, 1);
+        var signal = new JunctionSignal { RoadIndex = 23, Phase = SignalPhase.EastWestGreen };
+        signal.Advance(6.5f, settings, false, false);
+        Assert.IsTrue(signal.WalkOpen, "The signal is still open for a faster walker.");
+        em.SetComponentData(light, signal);
+        Move(0.25f);
+        AssertWalker(walker, 1, 0, false);
+
+        // Twenty seconds at this pace. The walker should still get a turn.
+        em.SetComponentData(walker, new PedestrianState { Node = 1, Speed = 0.3f });
+        signal = new JunctionSignal { RoadIndex = 23, Phase = SignalPhase.EastWestGreen };
+        signal.Advance(0.25f, settings, false, false);
+        em.SetComponentData(light, signal);
+        Move(0.25f);
+        AssertWalker(walker, 1, 0.075f, true);
+    }
+
+    [Test]
+    public void BlockedExitKeepsCrossingOccupiedUntilTheWalkerCanLeave()
+    {
+        var light = Signal(23, 0);
+        var crossing = Walker(1, 5.2f, true);
+        var blocker = Walker(2, 0.15f);
+        em.SetComponentData(blocker, new PedestrianState { Node = 2, Distance = 0.15f });
+        Move(0.125f);
+        AssertWalker(crossing, 1, 5.2f, true);
+        requests.Update(world.Unmanaged);
+        AssertSnapshot(light, false, true);
+        em.DestroyEntity(blocker);
+        Move(0.5f);
+        AssertWalker(crossing, 2, 0.2f, false);
+        requests.Update(world.Unmanaged);
+        AssertSnapshot(light, false, false);
     }
 
     [Test]

@@ -138,7 +138,8 @@ public static class ResidentGraphBuilder
         for (int i = 0; i < roads.Roads.Length; ++i)
         {
             var tile = roads.Roads[i];
-            if (!tile.Center.Equals(center) || tile.Type != RoadAuthoring.RoadType.Straight || tile.LaneCount != 2) continue;
+            if (!tile.Center.Equals(center) || tile.Type != RoadAuthoring.RoadType.Straight ||
+                !RoadNetworkAuthoring.HasTwoCurbLanes(ref roads, tile)) continue;
             for (int id = tile.FirstLane; id < tile.FirstLane + 2; ++id)
             {
                 var lane = roads.Lanes[id];

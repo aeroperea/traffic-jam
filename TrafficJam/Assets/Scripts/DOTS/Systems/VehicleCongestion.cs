@@ -104,8 +104,11 @@ public partial struct VehicleRoutingSystem
             int next = route[car.RouteIndex + 1].LaneId;
             if ((uint)next >= (uint)graph.Lanes.Length) return false;
             int junction = graph.Lanes[next].RoadIndex;
+            // A centre turn lane commits a driver one tile earlier. Give the
+            // router a chance to avoid a queue before reaching that fork.
             if ((uint)junction >= (uint)graph.Roads.Length ||
-                graph.Roads[junction].Type != RoadAuthoring.RoadType.Intersection) return false;
+                (graph.Roads[junction].Type != RoadAuthoring.RoadType.Intersection &&
+                    graph.Sibling(next) < 0)) return false;
 
             // Keep both bumpers on the approach and enough distance to stop for
             // a different movement before the next signal decision.

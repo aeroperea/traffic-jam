@@ -17,9 +17,18 @@ public struct RoadGraph
     public BlobArray<int> Entrances;
     public BlobArray<int> Exits;
     public BlobArray<LaneChangeLink> LaneChanges;
+    // Positive entries identify the pocket beside a through lane. Negative
+    // entries point back from the pocket. Store IDs plus one to reserve zero.
+    public BlobArray<int> TurnBranches;
     // Optional authored circuit. Its last lane connects back to its first.
     public BlobArray<int> ClockwiseLoop;
     public int LoopEntrance, LoopExit;
+
+    public bool IsPocket(int lane) =>
+        (uint)lane < (uint)TurnBranches.Length && TurnBranches[lane] < 0;
+
+    public int Sibling(int lane) =>
+        (uint)lane < (uint)TurnBranches.Length ? math.abs(TurnBranches[lane]) - 1 : -1;
 }
 
 public struct RoadTile

@@ -45,7 +45,11 @@ public static class PedestrianGraphBuilder
                         span += 10;
                         break;
                     }
-                    if (next.SuccessorCount != 1) break;
+                    // A fork into the left-turn pocket is still one sidewalk.
+                    // Always measure along the original straight curb lane.
+                    if (next.SuccessorCount == 1) continue;
+                    if (next.SuccessorCount != 2 || roads.Sibling(id) != roads.Successors[next.FirstSuccessor + 1]) break;
+                    if (roads.IsPocket(id)) id = roads.Sibling(id);
                 }
                 if (span < 20 || (farRoad >= 0 && farRoad < i)) continue;
 

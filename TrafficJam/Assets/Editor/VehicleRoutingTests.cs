@@ -26,16 +26,17 @@ public class VehicleRoutingTests
     }
 
     // The through route is 0..7. The turn at 4 follows 8..17 back onto 3.
-    static BlobAssetReference<RoadGraph> CreateLoopGraph(int brokenLane = -1)
+    static BlobAssetReference<RoadGraph> CreateLoopGraph(int brokenLane = -1, bool pocket = false)
     {
         using var builder = new BlobBuilder(Allocator.Temp);
         ref var graph = ref builder.ConstructRoot<RoadGraph>();
-        var lanes = new RoadLane[18];
+        var lanes = new RoadLane[pocket ? 19 : 18];
         var successors = new List<int>();
         for (int id = 0; id < lanes.Length; ++id)
         {
             int first = successors.Count;
-            if (id != 7 && id != brokenLane) successors.Add(id == 17 ? 3 : id + 1);
+            if (id != 7 && id != brokenLane) successors.Add(id == 17 ? 3 : id == 18 ? 7 : id + 1);
+            if (pocket && id == 3) successors.Add(18);
             if (id == 4) successors.Add(8);
             lanes[id] = new RoadLane
             {
@@ -47,8 +48,33 @@ public class VehicleRoutingTests
         builder.Construct(ref graph.Successors, successors.ToArray());
         graph.LoopEntrance = 0;
         graph.LoopExit = 7;
+        if (pocket)
+        {
+            var branches = new int[lanes.Length];
+            branches[4] = 19;
+            branches[18] = -5;
+            builder.Construct(ref graph.TurnBranches, branches);
+        }
         builder.Construct(ref graph.ClockwiseLoop, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 3);
         return builder.CreateBlobAssetReference<RoadGraph>(Allocator.Persistent);
+    }
+
+    [Test]
+    public void ReturnFromCircuitCanChooseLeftPocketWithoutSkippingTheLap()
+    {
+        using var graph = CreateLoopGraph(pocket: true);
+        using var world = new World("Loop with a turn pocket");
+        var em = world.EntityManager;
+        var route = em.AddBuffer<RouteLane>(em.CreateEntity());
+        var search = new VehicleRouteSearch(graph);
+        try
+        {
+            Assert.IsTrue(search.TryFind(0, 7, route, viaLoop: true));
+            var expected = new[] { 0, 1, 2, 3, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 3, 18, 7 };
+            Assert.AreEqual(expected.Length, route.Length);
+            for (int i = 0; i < expected.Length; ++i) Assert.AreEqual(expected[i], route[i].LaneId);
+        }
+        finally { search.Dispose(); }
     }
 
     [Test]

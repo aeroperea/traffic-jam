@@ -15,6 +15,18 @@ public sealed class CrosswalkCheck : IDisposable
     const float Tolerance = TrafficClearanceCheck.Tolerance;
     const byte NorthSouth = (1 << (int)RoadDirection.North) | (1 << (int)RoadDirection.South);
     const byte EastWest = (1 << (int)RoadDirection.East) | (1 << (int)RoadDirection.West);
+    // A transition may fall between two 125 ms samples and round up by one fixed step.
+    const double TimingTolerance = 0.16;
+    struct SignalHistory
+    {
+        public SignalPhase Phase;
+        public int Seen, Transitions;
+        public double Since;
+    }
+    readonly TrafficSettings settings;
+    readonly SignalHistory[] history;
+    double maxAllRed;
+    int clearances;
     readonly EntityManager em;
     EntityQuery walkers, parked;
     BlobAssetReference<RoadGraph> roads;
@@ -34,9 +46,12 @@ public sealed class CrosswalkCheck : IDisposable
         using var network = em.CreateEntityQuery(ComponentType.ReadOnly<RoadNetwork>());
         using var pedestrianNetwork = em.CreateEntityQuery(ComponentType.ReadOnly<PedestrianNetwork>());
         roads = network.GetSingleton<RoadNetwork>().Graph;
+        settings = em.GetComponentData<TrafficSettings>(network.GetSingletonEntity());
+        Assert.That(settings.ClearanceSeconds, Is.InRange(0.9f, 1.1f), "Expected about one second of all-red.");
         paths = pedestrianNetwork.GetSingleton<PedestrianNetwork>().Graph;
         Assert.IsTrue(roads.IsCreated && paths.IsCreated, "The city needs both road and pedestrian graphs.");
         int count = roads.Value.Roads.Length;
+        history = new SignalHistory[count];
         previouslyOpen = new byte[count];
         previouslyBlocked = new byte[count];
         vehicleArms = new byte[count];
@@ -99,15 +114,57 @@ public sealed class CrosswalkCheck : IDisposable
     static int ParallelArms(in JunctionSignal signal) => signal.Remaining <= 0f || signal.WalkClearing ? 0 :
         signal.NorthSouth == LightState.Green ? EastWest : signal.EastWest == LightState.Green ? NorthSouth : 0;
 
+    void CheckTiming(in JunctionSignal signal, double now)
+    {
+        int road = signal.RoadIndex;
+        ref var previous = ref history[road];
+        if (signal.WalkOpen && settings.WalkSeconds > 0f &&
+            signal.Remaining + Tolerance < settings.GreenSeconds - settings.WalkSeconds)
+            Assert.Fail($"Road {road} still admits walkers with {signal.Remaining:F3} s left on green.");
+        if (previous.Seen == 0) previous.Since = now;
+        else
+        {
+            double seconds = now - previous.Since;
+            bool allRed = previous.Phase == SignalPhase.AllRedToEastWest || previous.Phase == SignalPhase.AllRedToNorthSouth;
+            if (allRed && seconds > settings.ClearanceSeconds + TimingTolerance)
+                Assert.Fail($"Road {road} held {previous.Phase} for {seconds:F3} s with occupied arms " +
+                    $"{signal.OccupiedArms} and vehicle grants {signal.OccupantTripId}/{signal.SecondTripId}.");
+            if (previous.Phase == signal.Phase) return;
+            var next = previous.Phase == SignalPhase.AllRedToNorthSouth ? SignalPhase.NorthSouthGreen : previous.Phase + 1;
+            if (signal.Phase != next)
+                Assert.Fail($"Road {road} skipped {next} after {previous.Phase}.");
+            // Loading can begin partway through a phase. Only time complete intervals.
+            if (previous.Transitions > 0)
+            {
+                bool yellow = previous.Phase == SignalPhase.NorthSouthYellow || previous.Phase == SignalPhase.EastWestYellow;
+                float expected = allRed ? settings.ClearanceSeconds : yellow ? settings.YellowSeconds : settings.GreenSeconds;
+                // A bumper crossing the line can briefly extend green.
+                if (seconds < expected - TimingTolerance || (yellow && seconds > expected + TimingTolerance))
+                    Assert.Fail($"Road {road} held {previous.Phase} for {seconds:F3} s, expected {expected:F3} s.");
+                if (allRed)
+                {
+                    ++clearances;
+                    maxAllRed = Math.Max(maxAllRed, seconds);
+                }
+            }
+            ++previous.Transitions;
+            previous.Since = now;
+        }
+        previous.Phase = signal.Phase;
+        previous.Seen |= 1 << (int)signal.Phase;
+    }
+
     public void Sample(NativeArray<Entity> cars, Dictionary<int, JunctionSignal> byRoad)
     {
         ++samples;
+        double now = em.World.Time.ElapsedTime;
         foreach (var signal in byRoad.Values)
         {
             int road = signal.RoadIndex;
             vehicleArms[road] = parallelWalks[road] = 0;
             if (signal.Phase == SignalPhase.Walk)
                 Assert.Fail($"Road {road} entered a separate pedestrian phase.");
+            CheckTiming(signal, now);
             if (signal.OpenArms != (ParallelArms(signal) & ~signal.VehicleArms))
                 Assert.Fail($"Walk mask {signal.OpenArms} conflicts with {signal.Phase} on road {road}.");
             if ((signal.VehicleArms & (signal.OpenArms | signal.OccupiedArms)) != 0)
@@ -304,6 +361,17 @@ public sealed class CrosswalkCheck : IDisposable
 
     public void AssertCoverage()
     {
+        int cycled = 0;
+        for (int road = 0; road < history.Length; ++road)
+        {
+            if (history[road].Seen == 0) continue;
+            Assert.AreEqual(0x3f, history[road].Seen, $"Road {road} did not complete both signal directions.");
+            ++cycled;
+        }
+        UnityEngine.Debug.Log($"SIGNAL TIMING {cycled} junctions cycled, {clearances} complete all-red intervals, " +
+            $"longest sampled all-red {maxAllRed:F3} s at 125 ms sample spacing.");
+        Assert.AreEqual(16, cycled);
+        Assert.GreaterOrEqual(clearances, cycled * 2);
         UnityEngine.Debug.Log($"CROSSWALKS {samples} samples, {moved.Count}/{previous.Count} walkers moved, " +
             $"{waitingSamples} waiting observations at {waitedAt.Count} signals, {crossings} crossings at " +
             $"{finishedAt.Count} signals, {redTurns.Count} right turns on red, {clearanceChecks} clearance checks. " +

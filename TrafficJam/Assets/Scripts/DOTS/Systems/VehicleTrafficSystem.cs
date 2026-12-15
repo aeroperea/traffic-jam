@@ -124,7 +124,8 @@ public partial struct VehicleTrafficSystem : ISystem
         bool parallelLanes = graph.Value.LaneChanges.Length > 0;
         var changes = SystemAPI.GetComponentLookup<VehicleLaneChange>(true);
         var bins = new LaneBins(graph.Value.Lanes.Length);
-        var lanes = new NativeParallelMultiHashMap<int, Occupant>(parallelLanes ? 2 * capacity : capacity, allocator);
+        int copies = 1 + (parallelLanes ? 1 : 0) + (graph.Value.TurnBranches.Length != 0 ? 1 : 0);
+        var lanes = new NativeParallelMultiHashMap<int, Occupant>(copies * capacity, allocator);
         var decisions = new NativeParallelHashMap<int, JunctionDecision>(math.max(1, signalCount), allocator);
         var crossings = new NativeParallelMultiHashMap<int, Crossing>(signalCount > 0 ? capacity : 1, allocator);
 
@@ -232,6 +233,11 @@ public partial struct VehicleTrafficSystem : ISystem
             int cell = Bins.Cell(math.min(car.Distance, length));
             var occupant = new Occupant { TripId = trip.Id, Distance = car.Distance, HalfLength = half };
             Lanes.Add(Bins.Key(car.LaneId, cell), occupant);
+            // These paths share an entrance. A car occupies both queues until
+            // its rear has passed the taper. The last 10 m are fully divided.
+            int sibling = graph.Sibling(car.LaneId);
+            if (sibling >= 0 && car.Distance - half < length - 10f)
+                Lanes.Add(Bins.Key(sibling, cell), occupant);
             bool changing = false;
             if (ParallelLanes && Changes.TryGetComponent(entity, out var change) && change.Active)
             {
@@ -363,7 +369,8 @@ public partial struct VehicleTrafficSystem : ISystem
             if (open && !redTurn)
             {
                 if (first.TripId == 0) first = Pick(signal, default);
-                if (first.TripId != 0 && second.TripId == 0 && StraightOrRight(first))
+                if (first.TripId != 0 && second.TripId == 0 &&
+                    (StraightOrRight(first) || Graph.Value.Sibling(first.Approach) >= 0))
                     second = Pick(signal, first);
                 if (first.TripId == 0 && allowRed)
                 {
@@ -398,9 +405,17 @@ public partial struct VehicleTrafficSystem : ISystem
                 // from rest. Recheck priority and the exit until the bumper enters.
                 if (onRed && (car.Phase == ApproachPhase.Approaching || Turn(car.From, car.To) != 3 ||
                     (car.Phase != ApproachPhase.StoppedOnRed && car.TripId != signal.RightOnRedTripId))) continue;
-                if (first.TripId != 0 && (first.TripId == car.TripId || first.Approach == car.Approach || first.Exit == car.Exit ||
-                    first.To == car.To || ((int)first.From + 2) % 4 != (int)car.From || !StraightOrRight(car)))
-                    continue;
+                if (first.TripId != 0)
+                {
+                    if (first.TripId == car.TripId || first.Approach == car.Approach ||
+                        first.Exit == car.Exit || first.To == car.To) continue;
+                    // A centre left and the neighbouring through/right path
+                    // diverge. Opposing traffic must still yield to that left.
+                    bool beside = first.From == car.From && car.Approach >= 0 &&
+                        Graph.Value.Sibling(first.Approach) == car.Approach;
+                    if (!beside && (((int)first.From + 2) % 4 != (int)car.From ||
+                        !StraightOrRight(first) || !StraightOrRight(car))) continue;
+                }
                 bool retained = signal.HasGrant(car.TripId);
                 bool keepBest = signal.HasGrant(best.TripId);
                 if ((best.TripId == 0 || (retained != keepBest ? retained : car.TripId < best.TripId)) &&

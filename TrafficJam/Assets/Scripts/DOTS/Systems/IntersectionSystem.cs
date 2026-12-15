@@ -68,16 +68,20 @@ public struct JunctionSignal : IComponentData
         }
 
         Remaining = math.max(0, Remaining - dt);
+        // Repeated subtraction at 60 Hz leaves a fraction of a microsecond
+        // after one second. Don't give that residue an entire extra tick.
+        if (Remaining < 0.00001f) Remaining = 0f;
         // Start WALK with the parallel green, then leave a clearance interval
         // for people already in the street. Turns still wait on occupied arms.
-        WalkClearing = Phase != SignalPhase.Walk && settings.WalkSeconds > 0f &&
+        bool green = Phase == SignalPhase.NorthSouthGreen || Phase == SignalPhase.EastWestGreen;
+        WalkClearing = green && settings.WalkSeconds > 0f &&
             Remaining < settings.GreenSeconds - settings.WalkSeconds;
         if (Remaining > 0) return;
 
-        // Close admission at yellow. Both the last rear bumper and the slowest
-        // pedestrian must clear before the perpendicular traffic gets green.
-        if (entering || ((occupied || WalkOccupied) && NorthSouth == LightState.Red && EastWest == LightState.Red))
-            return;
+        // Hold only a bumper already entering on green. All-red has a fixed
+        // duration. Committed vehicles keep their grants and OccupiedArms still
+        // blocks conflicting traffic after the next green starts.
+        if (green && entering && occupied) return;
         Phase = Phase == SignalPhase.Walk || Phase == SignalPhase.AllRedToNorthSouth
             ? SignalPhase.NorthSouthGreen : Phase + 1;
         WalkClearing = false;

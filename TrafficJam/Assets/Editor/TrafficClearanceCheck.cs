@@ -103,6 +103,8 @@ public class TrafficClearanceTests
         float half = width * scale * 0.5f;
         Assert.Greater(CurbParking.Offset - half, 1.85f + 0.1f);
         Assert.Less(3.387f + CurbParking.Offset + half, 8.02f - 0.35f - 0.1f);
+        Assert.Greater(CurbParking.PocketRoadOffset - half, 2.45f * 0.5f + 0.1f);
+        Assert.Less(3.387f + CurbParking.PocketRoadOffset + half, 7.1f);
     }
 
     static TrafficClearanceCheck.Footprint CarAt(float x, float z, float yaw)

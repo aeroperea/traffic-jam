@@ -313,9 +313,21 @@ public struct VehicleRouteSearch : System.IDisposable
         if (start != network.LoopEntrance || destination != network.LoopExit || start == destination ||
             !ValidLoop(ref network) || !AppendShortest(start, loop[0], route, useTraffic: false)) return false;
 
-        // Both shortest legs include the anchor. Keep its second visit in the
-        // buffer so motion and junction lookahead see the entire return straight.
-        if (AppendShortest(loop[0], destination, route, insertLoop: true, useTraffic: false)) return true;
+        // The return to an approach can require a different lane from the
+        // first visit. Start the exit search on its feeder so it can take
+        // the left pocket instead of driving another block to turn around.
+        int exitStart = loop[0], insertUntil = loop.Length;
+        int last = loop[loop.Length - 1];
+        var feeder = network.Lanes[last];
+        int pocket = network.Sibling(exitStart);
+        if (pocket >= 0 && feeder.SuccessorCount == 2 &&
+            (network.Successors[feeder.FirstSuccessor] == pocket ||
+             network.Successors[feeder.FirstSuccessor + 1] == pocket))
+        {
+            exitStart = last;
+            --insertUntil;
+        }
+        if (AppendShortest(exitStart, destination, route, insertUntil: insertUntil, useTraffic: false)) return true;
         route.Clear();
         return false;
     }
@@ -391,7 +403,7 @@ public struct VehicleRouteSearch : System.IDisposable
     }
 
     bool AppendShortest(int start, int destination, DynamicBuffer<RouteLane> route,
-        bool insertLoop = false, bool useTraffic = true, int prefix = -1, float budget = float.PositiveInfinity)
+        int insertUntil = 0, bool useTraffic = true, int prefix = -1, float budget = float.PositiveInfinity)
     {
         ref var network = ref graph.Value;
         ++searchId; // Avoid clearing the entire table between requests.
@@ -434,14 +446,13 @@ public struct VehicleRouteSearch : System.IDisposable
         // Reserve once for the whole leg, including the optional lap, rather
         // than growing the dynamic buffer repeatedly as each lane is appended.
         int write = prefix >= 0 ? prefix : route.Length;
-        if (insertLoop) write += network.ClockwiseLoop.Length - 1;
+        if (insertUntil > 0) write += insertUntil - 1;
         for (int i = destination; i != -1; i = visits[i].Parent) ++write;
         route.ResizeUninitialized(write);
         for (int i = destination; i != -1; i = visits[i].Parent)
             route[--write] = new RouteLane { LaneId = i };
-        if (insertLoop)
-            for (int i = network.ClockwiseLoop.Length - 1; i > 0; --i)
-                route[--write] = new RouteLane { LaneId = network.ClockwiseLoop[i] };
+        for (int i = insertUntil - 1; i > 0; --i)
+            route[--write] = new RouteLane { LaneId = network.ClockwiseLoop[i] };
         return true;
     }
 

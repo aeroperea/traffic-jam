@@ -10,6 +10,9 @@ public sealed class RoadNetworkAuthoring : MonoBehaviour
     [Tooltip("Maximum 3D separation in metres between an exit and a compatible entrance.")]
     [Min(0.001f)] public float connectionTolerance = 0.05f;
 
+    [Tooltip("Fan out into a dedicated centre left-turn pocket on eligible two-way city approaches.")]
+    public bool turnPockets;
+
     [Header("Optional clockwise demo circuit")]
     [Tooltip("A straight immediately before the first right turn. The baker traces the block and finds its feeder roads.")]
     public RoadAuthoring loopStart;
@@ -31,7 +34,7 @@ public sealed class RoadNetworkAuthoring : MonoBehaviour
         for (int i = 0; i < roads.Roads.Length; ++i)
         {
             var tile = roads.Roads[i];
-            if (tile.Type != RoadAuthoring.RoadType.Straight || tile.LaneCount != 2) continue;
+            if (tile.Type != RoadAuthoring.RoadType.Straight || !HasTwoCurbLanes(ref roads, tile)) continue;
             var a = roads.Lanes[tile.FirstLane];
             var b = roads.Lanes[tile.FirstLane + 1];
             if (Mathf.Abs(a.Length - 20f) > 0.1f || Mathf.Abs(b.Length - 20f) > 0.1f ||
@@ -42,6 +45,16 @@ public sealed class RoadNetworkAuthoring : MonoBehaviour
                 if (!reserved.Contains(id)) bays[id] = new AmbientBay { Value = createBay() };
         }
         return bays;
+    }
+
+    // The two original curb lanes stay first. Turn-only branches never get
+    // their own doors, parking bays or pickups.
+    public static bool HasTwoCurbLanes(ref RoadGraph graph, RoadTile tile)
+    {
+        if (tile.LaneCount < 2) return false;
+        for (int i = 2; i < tile.LaneCount; ++i)
+            if (!graph.IsPocket(tile.FirstLane + i)) return false;
+        return true;
     }
 
     sealed class NetworkBaker : Baker<RoadNetworkAuthoring>

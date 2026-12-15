@@ -270,6 +270,10 @@ public class RoadNetworkTests
         var exits = new HashSet<Entity>();
         var loopExits = new HashSet<Entity>();
         var queue = new List<(int lane, float distance, float length)>();
+        var pocketTrips = new HashSet<uint>();
+        var parallelTrips = new HashSet<uint>();
+        var approachesInside = new HashSet<int>();
+        int beside = 0;
         bool stopped = false, paired = false, independent = false;
         int peak = 0, maxJunctions = 0, previousExits = 0;
         int minFleet = int.MaxValue, movingSamples = 0, movingPeak = 0;
@@ -286,6 +290,7 @@ public class RoadNetworkTests
                 byRoad.Clear();
                 active.Clear();
                 queue.Clear();
+                approachesInside.Clear();
                 var firstPhase = em.GetComponentData<JunctionSignal>(controllers[0]).Phase;
                 foreach (var controller in controllers)
                 {
@@ -326,12 +331,20 @@ public class RoadNetworkTests
                     starts.Add(trip.StartLane);
 
                     var lane = graph.Value.Lanes[state.LaneId];
+                    Assert.IsFalse(graph.Value.IsPocket(trip.StartLane), "Mid-fork departure");
+                    if (graph.Value.IsPocket(state.LaneId)) pocketTrips.Add(trip.Id);
                     var road = graph.Value.Roads[lane.RoadIndex];
                     if (road.Type == RoadAuthoring.RoadType.Intersection)
                     {
                         Assert.IsTrue(byRoad[lane.RoadIndex].HasGrant(trip.Id));
                         Assert.LessOrEqual(math.cmax(math.abs(pose.Position.xz - road.Center.xz)), 10.01f);
                         if (!active.Add(lane.RoadIndex)) paired = true;
+                        if (state.RouteIndex > 0)
+                        {
+                            int approach = route[state.RouteIndex - 1].LaneId;
+                            if (approachesInside.Contains(graph.Value.Sibling(approach))) ++beside;
+                            approachesInside.Add(approach);
+                        }
                         visited.Add(lane.RoadIndex);
                     }
                     else
@@ -339,6 +352,9 @@ public class RoadNetworkTests
                         float length = em.GetComponentData<VehicleSize>(entity).Length;
                         foreach (var other in queue)
                         {
+                            if (graph.Value.Sibling(state.LaneId) == other.lane &&
+                                math.abs(other.distance - state.Distance) < 2f)
+                                parallelTrips.Add(trip.Id);
                             if (other.lane != state.LaneId) continue;
                             float gap = math.abs(state.Distance - other.distance) - 0.5f * (length + other.length);
                             Assert.GreaterOrEqual(gap, settings.MinGap - 0.001f, "Insufficient bumper gap.");
@@ -362,8 +378,13 @@ public class RoadNetworkTests
                         int index = 0;
                         while (index < route.Length && route[index].LaneId != graph.Value.ClockwiseLoop[0]) index++;
                         Assert.Less(index + 12, route.Length);
-                        for (int k = 0; k <= 12; k++)
-                            Assert.AreEqual(graph.Value.ClockwiseLoop[k % 12], route[index + k].LaneId);
+                        for (int k = 0; k < 12; k++)
+                            Assert.AreEqual(graph.Value.ClockwiseLoop[k], route[index + k].LaneId);
+                        // At (100, 60) the first visit turns right and the return
+                        // must use its left pocket to head north towards the exit.
+                        int returning = route[index + 12].LaneId;
+                        Assert.IsTrue(graph.Value.IsPocket(returning));
+                        Assert.AreEqual(graph.Value.ClockwiseLoop[0], graph.Value.Sibling(returning));
                     }
                     if (state.LaneId == trip.DestinationLane && state.Distance > lane.Length - 5f)
                     {
@@ -401,6 +422,15 @@ public class RoadNetworkTests
         uint spawned = em.GetComponentData<TrafficDemand>(network).LastId;
         Debug.Log($"BLOCK spawned {spawned}, peak {peak}, completed {finished}, laps {laps}, concurrent junctions {maxJunctions}, paired {paired}.");
         Debug.Log($"CITY DENSITY minimum {minFleet}, moving mean {movingSamples / 2400f:F1}, moving peak {movingPeak}.");
+        Debug.Log($"CITY LANES {pocketTrips.Count} trips used a left pocket, {parallelTrips.Count} trips sampled side by side, {beside} samples with adjacent lanes both crossing.");
+        Assert.Greater(pocketTrips.Count, 0);
+        Assert.Greater(beside, 0, "Expected a through or right turn alongside a left from the same approach.");
+        Assert.Greater(parallelTrips.Count, 0, "Expected side-by-side cars on the widened approaches.");
+        var surface = GameObject.Find("Traffic Street Surface");
+        Assert.IsNotNull(surface);
+        var mesh = surface.GetComponent<MeshFilter>().sharedMesh;
+        Assert.AreEqual(4, mesh.subMeshCount);
+        Assert.Greater(mesh.GetIndexCount(3), 0u, "The new curbs should replace the raised straight tiles.");
         Assert.GreaterOrEqual(minFleet, 75, "The city should stay populated after the opening wave.");
         Assert.Greater(movingSamples, 2400 * 10, "The streets must keep moving.");
         Debug.Log($"CITY MAP after minute one, {inView / (float)samples:F1} in view and {movingInView / (float)samples:F1} moving on average.");
@@ -445,9 +475,11 @@ public class RoadNetworkTests
         Assert.IsTrue(blob.IsCreated);
         ref var graph = ref blob.Value;
         Assert.AreEqual(84, graph.Roads.Length);
-        Assert.AreEqual(262, graph.Lanes.Length);
-        Assert.AreEqual(1146, graph.Samples.Length);
-        Assert.AreEqual(332, graph.Successors.Length);
+        const int pockets = 38;
+        Assert.AreEqual(262 + pockets, graph.Lanes.Length);
+        Assert.AreEqual(graph.Lanes.Length, graph.TurnBranches.Length);
+        Assert.AreEqual(2897, graph.Samples.Length);
+        Assert.AreEqual(332 + pockets, graph.Successors.Length);
         Assert.AreEqual(3, graph.Entrances.Length);
         Assert.AreEqual(3, graph.Exits.Length);
         Assert.AreEqual(12, graph.ClockwiseLoop.Length);
@@ -466,6 +498,7 @@ public class RoadNetworkTests
         var incoming = new int[graph.Lanes.Length];
         int junctionPaths = 0;
         int approaches = 0;
+        int splits = 0;
         int openEnds = 0;
         for (int i = 0; i < graph.Lanes.Length; ++i)
         {
@@ -487,7 +520,21 @@ public class RoadNetworkTests
                 junctionPaths++;
             }
             if (lane.SuccessorCount == 0) openEnds++;
-            if (lane.SuccessorCount > 1) approaches++;
+            int sibling = graph.Sibling(i);
+            if (sibling >= 0)
+            {
+                Assert.AreEqual(i, graph.Sibling(sibling));
+                Assert.AreEqual(lane.RoadIndex, graph.Lanes[sibling].RoadIndex);
+                Assert.AreNotEqual(graph.IsPocket(i), graph.IsPocket(sibling));
+                Assert.AreEqual(graph.Samples[lane.FirstSample].Position, graph.Samples[graph.Lanes[sibling].FirstSample].Position);
+                if (graph.IsPocket(i))
+                {
+                    ++splits;
+                    Assert.AreEqual(1, lane.SuccessorCount);
+                    var stop = graph.Samples[lane.FirstSample + lane.SampleCount - 1].Position;
+                    Assert.AreEqual(10f, math.distance(stop, road.Center), 0.001f);
+                }
+            }
             Assert.AreEqual(0, graph.Samples[lane.FirstSample].Distance);
             int last = lane.FirstSample + lane.SampleCount - 1;
             for (int n = lane.FirstSample + 1; n <= last; ++n)
@@ -503,12 +550,24 @@ public class RoadNetworkTests
                 Assert.Less(math.distance(graph.Samples[last].Position, graph.Samples[next.FirstSample].Position), 0.001f);
                 Assert.IsTrue(DirectionByteCodec.TryUnpack(next.DirectionKey, out var nextTo, out var nextFrom));
                 Assert.AreEqual(((int)to + 2) % 4, (int)nextFrom);
-                Assert.AreEqual(0, exitMask & (1 << (int)nextTo), "Duplicate turn");
+                if (graph.Roads[next.RoadIndex].Type == RoadAuthoring.RoadType.Intersection)
+                {
+                    if (j == 0 && !graph.IsPocket(i)) ++approaches;
+                    if (sibling >= 0)
+                        Assert.AreEqual(graph.IsPocket(i), ((int)nextTo - (int)nextFrom + 4) % 4 == 1);
+                }
+                if ((exitMask & (1 << (int)nextTo)) != 0)
+                {
+                    Assert.AreEqual(2, lane.SuccessorCount);
+                    Assert.IsTrue(graph.IsPocket(nextIndex));
+                    Assert.AreEqual(graph.Successors[lane.FirstSuccessor], graph.Sibling(nextIndex));
+                }
                 exitMask |= 1 << (int)nextTo;
             }
         }
         Assert.AreEqual(126, junctionPaths);
         Assert.AreEqual(53, approaches);
+        Assert.AreEqual(pockets, splits);
         Assert.AreEqual(3, openEnds);
         Assert.AreEqual(3, Array.FindAll(incoming, count => count == 0).Length);
     }

@@ -91,6 +91,12 @@ public partial struct PedestrianMovementSystem : ISystem
     // and track intersection are within 3.5 m of the curb, plus 1.2 m lookahead.
     const float QueueLine = 4.8f;
 
+    struct WalkWindow
+    {
+        public byte Arms;
+        public float GreenLeft;
+    }
+
     struct Proposal
     {
         public int Owner;
@@ -124,7 +130,8 @@ public partial struct PedestrianMovementSystem : ISystem
             SystemAPI.GetComponentTypeHandle<WalkRouteCache>(true), out uint version);
         int count = signals.CalculateEntityCountWithoutFiltering();
         var allocator = state.WorldUpdateAllocator;
-        var open = new NativeParallelHashMap<int, byte>(math.max(1, count), allocator);
+        SystemAPI.TryGetSingleton<TrafficSettings>(out var settings);
+        var open = new NativeParallelHashMap<int, WalkWindow>(math.max(1, count), allocator);
         var read = new ReadSignalsJob { Open = open.AsParallelWriter() };
         var lights = count < ParallelThreshold ? read.Schedule(state.Dependency) : read.ScheduleParallel(state.Dependency);
         // This query has no filters or enableable components. Offsets depend
@@ -136,6 +143,7 @@ public partial struct PedestrianMovementSystem : ISystem
         var preview = new PreviewJob
         {
             Graph = graph, Open = open, Delta = SystemAPI.Time.DeltaTime, Grid = grid.AsParallelWriter(),
+            GreenSeconds = settings.GreenSeconds, YellowSeconds = settings.YellowSeconds,
             Cache = cache.Routes, CacheVersion = version, Passengers = SystemAPI.GetComponentTypeHandle<WalkPassenger>(true),
             Routes = SystemAPI.GetBufferTypeHandle<WalkStep>(true), Offsets = offsets, Steps = steps,
             Entities = SystemAPI.GetEntityTypeHandle(), States = SystemAPI.GetComponentTypeHandle<PedestrianState>(true)
@@ -152,11 +160,15 @@ public partial struct PedestrianMovementSystem : ISystem
     [BurstCompile]
     partial struct ReadSignalsJob : IJobEntity
     {
-        public NativeParallelHashMap<int, byte>.ParallelWriter Open;
+        public NativeParallelHashMap<int, WalkWindow>.ParallelWriter Open;
 
         void Execute(in JunctionSignal signal)
         {
-            if (signal.WalkOpen) Open.TryAdd(signal.RoadIndex, signal.OpenArms);
+            if (signal.WalkOpen) Open.TryAdd(signal.RoadIndex, new WalkWindow
+            {
+                Arms = signal.OpenArms,
+                GreenLeft = signal.Phase == SignalPhase.Walk ? float.PositiveInfinity : signal.Remaining
+            });
         }
     }
 
@@ -175,7 +187,7 @@ public partial struct PedestrianMovementSystem : ISystem
     struct PreviewJob : IJobChunk
     {
         [ReadOnly] public BlobAssetReference<PedestrianGraph> Graph;
-        [ReadOnly] public NativeParallelHashMap<int, byte> Open;
+        [ReadOnly] public NativeParallelHashMap<int, WalkWindow> Open;
         [ReadOnly] public BufferTypeHandle<WalkStep> Routes;
         [ReadOnly] public ComponentTypeHandle<WalkPassenger> Passengers;
         [ReadOnly] public BlobAssetReference<WalkRoutes> Cache;
@@ -186,7 +198,7 @@ public partial struct PedestrianMovementSystem : ISystem
         [ReadOnly] public NativeArray<int> Offsets;
         // Each worker writes only its own chunk's disjoint [offset, offset + count) range.
         [NativeDisableParallelForRestriction] public NativeArray<Proposal> Steps;
-        public float Delta;
+        public float Delta, GreenSeconds, YellowSeconds;
 
         public void Execute(in ArchetypeChunk chunk, int unfilteredChunkIndex, bool useEnabledMask, in v128 chunkEnabledMask)
         {
@@ -317,8 +329,13 @@ public partial struct PedestrianMovementSystem : ISystem
                 {
                     // An exact arrival at the curb waits for a positive step on WALK.
                     walker.Distance = 0f;
-                    if (remaining == 0f || !Open.TryGetValue(segment.RoadIndex, out var allowed) ||
-                        (allowed & segment.Arms) != segment.Arms) break;
+                    if (remaining == 0f || !Open.TryGetValue(segment.RoadIndex, out var window) ||
+                        (window.Arms & segment.Arms) != segment.Arms) break;
+                    // Aim to reach the far curb before all-red. For a walker who
+                    // needs longer than a full green, allow an early start and
+                    // keep the arm protected until they actually leave the street.
+                    float required = math.min(segment.Length, GreenSeconds * walker.Speed);
+                    if ((window.GreenLeft + YellowSeconds + Delta) * walker.Speed < required) break;
                     walker.Crossing = true;
                 }
 
