@@ -26,9 +26,9 @@ public partial struct PedestrianRequestSystem : ISystem
     public void OnUpdate(ref SystemState state)
     {
         int count = walkers.CalculateEntityCountWithoutFiltering();
-        // Each walker can publish at most one event. Keep only distinct events
-        // so a long queue at one curb still costs two lookups at its signal.
-        var snapshot = new NativeParallelHashSet<int>(math.max(1, count), state.WorldUpdateAllocator);
+        // At most one byte per walker. The low nibble identifies waiting arms
+        // and the high nibble protects occupied arms through clearance.
+        var snapshot = new NativeParallelMultiHashMap<int, byte>(math.max(1, count), state.WorldUpdateAllocator);
         var observed = state.Dependency;
         if (count > 0 && SystemAPI.TryGetSingleton<PedestrianNetwork>(out var network) && network.Graph.IsCreated)
         {
@@ -50,7 +50,7 @@ public partial struct PedestrianRequestSystem : ISystem
     partial struct ObserveJob : IJobEntity
     {
         [ReadOnly] public BlobAssetReference<PedestrianGraph> Graph;
-        public NativeParallelHashSet<int>.ParallelWriter Snapshot;
+        public NativeParallelMultiHashMap<int, byte>.ParallelWriter Snapshot;
 
         void Execute(in PedestrianState walker)
         {
@@ -58,20 +58,21 @@ public partial struct PedestrianRequestSystem : ISystem
             if ((uint)walker.Node >= (uint)Graph.Value.Segments.Length) return;
             ref var segment = ref Graph.Value.Segments[walker.Node];
             if (segment.RoadIndex < 0 || !(segment.Length > 0f)) return;
-            // Nonnegative indices identify requests. Their complements identify occupancy.
-            Snapshot.Add(walker.Crossing ? ~segment.RoadIndex : segment.RoadIndex);
+            Snapshot.Add(segment.RoadIndex, (byte)(segment.Arms << (walker.Crossing ? 4 : 0)));
         }
     }
 
     [BurstCompile]
     partial struct PublishJob : IJobEntity
     {
-        [ReadOnly] public NativeParallelHashSet<int> Snapshot;
+        [ReadOnly] public NativeParallelMultiHashMap<int, byte> Snapshot;
 
         void Execute(ref JunctionSignal signal)
         {
-            signal.WalkRequested = signal.RoadIndex >= 0 && Snapshot.Contains(signal.RoadIndex);
-            signal.WalkOccupied = signal.RoadIndex >= 0 && Snapshot.Contains(~signal.RoadIndex);
+            int masks = 0;
+            foreach (var arms in Snapshot.GetValuesForKey(signal.RoadIndex)) masks |= arms;
+            signal.RequestedArms = (byte)(masks & 15);
+            signal.OccupiedArms = (byte)(masks >> 4);
         }
     }
 }
@@ -123,7 +124,7 @@ public partial struct PedestrianMovementSystem : ISystem
             SystemAPI.GetComponentTypeHandle<WalkRouteCache>(true), out uint version);
         int count = signals.CalculateEntityCountWithoutFiltering();
         var allocator = state.WorldUpdateAllocator;
-        var open = new NativeParallelHashSet<int>(math.max(1, count), allocator);
+        var open = new NativeParallelHashMap<int, byte>(math.max(1, count), allocator);
         var read = new ReadSignalsJob { Open = open.AsParallelWriter() };
         var lights = count < ParallelThreshold ? read.Schedule(state.Dependency) : read.ScheduleParallel(state.Dependency);
         // This query has no filters or enableable components. Offsets depend
@@ -151,11 +152,11 @@ public partial struct PedestrianMovementSystem : ISystem
     [BurstCompile]
     partial struct ReadSignalsJob : IJobEntity
     {
-        public NativeParallelHashSet<int>.ParallelWriter Open;
+        public NativeParallelHashMap<int, byte>.ParallelWriter Open;
 
         void Execute(in JunctionSignal signal)
         {
-            if (signal.WalkOpen) Open.Add(signal.RoadIndex);
+            if (signal.WalkOpen) Open.TryAdd(signal.RoadIndex, signal.OpenArms);
         }
     }
 
@@ -174,7 +175,7 @@ public partial struct PedestrianMovementSystem : ISystem
     struct PreviewJob : IJobChunk
     {
         [ReadOnly] public BlobAssetReference<PedestrianGraph> Graph;
-        [ReadOnly] public NativeParallelHashSet<int> Open;
+        [ReadOnly] public NativeParallelHashMap<int, byte> Open;
         [ReadOnly] public BufferTypeHandle<WalkStep> Routes;
         [ReadOnly] public ComponentTypeHandle<WalkPassenger> Passengers;
         [ReadOnly] public BlobAssetReference<WalkRoutes> Cache;
@@ -316,7 +317,8 @@ public partial struct PedestrianMovementSystem : ISystem
                 {
                     // An exact arrival at the curb waits for a positive step on WALK.
                     walker.Distance = 0f;
-                    if (remaining == 0f || !Open.Contains(segment.RoadIndex)) break;
+                    if (remaining == 0f || !Open.TryGetValue(segment.RoadIndex, out var allowed) ||
+                        (allowed & segment.Arms) != segment.Arms) break;
                     walker.Crossing = true;
                 }
 

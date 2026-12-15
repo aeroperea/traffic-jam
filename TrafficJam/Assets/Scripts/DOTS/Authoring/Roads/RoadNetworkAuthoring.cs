@@ -15,6 +15,35 @@ public sealed class RoadNetworkAuthoring : MonoBehaviour
     public RoadAuthoring loopStart;
     public RoadDirection loopDirection = RoadDirection.East;
 
+    // Keep the scene and benchmark on the same lane-to-bay mapping. Unavailable
+    // lanes retain Entity.Null, so a trip can look up its destination directly.
+    public static AmbientBay[] BuildAmbientBays(ref RoadGraph roads, List<PlaceAccess> places, Func<Entity> createBay)
+    {
+        var reserved = new HashSet<int>();
+        for (int i = 0; i < roads.Entrances.Length; ++i) reserved.Add(roads.Entrances[i]);
+        for (int i = 0; i < roads.Exits.Length; ++i) reserved.Add(roads.Exits[i]);
+        foreach (var place in places)
+        {
+            reserved.Add(place.Entrance);
+            reserved.Add(place.Exit);
+        }
+        var bays = new AmbientBay[roads.Lanes.Length];
+        for (int i = 0; i < roads.Roads.Length; ++i)
+        {
+            var tile = roads.Roads[i];
+            if (tile.Type != RoadAuthoring.RoadType.Straight || tile.LaneCount != 2) continue;
+            var a = roads.Lanes[tile.FirstLane];
+            var b = roads.Lanes[tile.FirstLane + 1];
+            if (Mathf.Abs(a.Length - 20f) > 0.1f || Mathf.Abs(b.Length - 20f) > 0.1f ||
+                !DirectionByteCodec.TryUnpack(a.DirectionKey, out var to, out var from) ||
+                !DirectionByteCodec.TryUnpack(b.DirectionKey, out var back, out var opposite) ||
+                to != opposite || from != back || ((int)to + 2) % 4 != (int)from) continue;
+            for (int id = tile.FirstLane; id < tile.FirstLane + 2; ++id)
+                if (!reserved.Contains(id)) bays[id] = new AmbientBay { Value = createBay() };
+        }
+        return bays;
+    }
+
     sealed class NetworkBaker : Baker<RoadNetworkAuthoring>
     {
         public override void Bake(RoadNetworkAuthoring network)
@@ -59,8 +88,20 @@ public sealed class RoadNetworkAuthoring : MonoBehaviour
             if (pedestrians && IsActiveAndEnabled(pedestrians))
                 paths = BakePedestrians(pedestrians, ref graph.Value);
             var residents = GetComponent<ResidentAuthoring>();
+            var places = new List<PlaceAccess>();
             if (residents && IsActiveAndEnabled(residents))
-                BakeResidents(residents, ref graph.Value, paths, pedestrians ? pedestrians.speed : 1.6f);
+                BakeResidents(residents, ref graph.Value, paths, pedestrians ? pedestrians.speed : 1.6f, places);
+            var spawner = GetComponent<TrafficSpawnerAuthoring>();
+            if (spawner && IsActiveAndEnabled(spawner) && spawner.localParking)
+            {
+                var bays = BuildAmbientBays(ref graph.Value, places, () =>
+                {
+                    var bay = CreateAdditionalEntity(TransformUsageFlags.None);
+                    AddComponent(bay, new ParkingBay());
+                    return bay;
+                });
+                AddBuffer<AmbientBay>(GetEntity(TransformUsageFlags.None)).CopyFrom(bays);
+            }
             var signalRenderers = new HashSet<Entity>();
             for (int i = 0; i < graph.Value.Roads.Length; ++i)
             {
@@ -70,13 +111,13 @@ public sealed class RoadNetworkAuthoring : MonoBehaviour
             }
         }
 
-        void BakeResidents(ResidentAuthoring options, ref RoadGraph roads, BlobAssetReference<PedestrianGraph> paths, float speed)
+        void BakeResidents(ResidentAuthoring options, ref RoadGraph roads, BlobAssetReference<PedestrianGraph> paths,
+            float speed, List<PlaceAccess> places)
         {
             if (options.places != null)
                 foreach (var place in options.places)
                     if (DependsOn(place.road)) GetComponent<Transform>(place.road);
 
-            var places = new List<PlaceAccess>();
             BlobAssetReference<PersonDomain> domain;
             try
             {

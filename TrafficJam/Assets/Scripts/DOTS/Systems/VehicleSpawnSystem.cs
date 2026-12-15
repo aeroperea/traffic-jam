@@ -24,7 +24,14 @@ public static class CurbParking
 [UpdateInGroup(typeof(TrafficSimulationGroup), OrderFirst = true)]
 public partial struct VehicleSpawnSystem : ISystem
 {
+    struct InteriorStart
+    {
+        public int Lane, Exit;
+    }
+
     EntityQuery vehicles, gates;
+    BlobAssetReference<RoadGraph> cachedGraph;
+    NativeList<InteriorStart> starts;
     float countdown;
 
     [BurstCompile]
@@ -34,6 +41,13 @@ public partial struct VehicleSpawnSystem : ISystem
         state.RequireForUpdate<RoadNetwork>();
         vehicles = SystemAPI.QueryBuilder().WithAll<Car, VehicleState>().Build();
         gates = SystemAPI.QueryBuilder().WithAll<DepartureGate>().Build();
+        starts = new NativeList<InteriorStart>(0, Allocator.Persistent);
+    }
+
+    [BurstCompile]
+    public void OnDestroy(ref SystemState state)
+    {
+        if (starts.IsCreated) starts.Dispose(state.Dependency).Complete();
     }
 
     [BurstCompile]
@@ -47,16 +61,19 @@ public partial struct VehicleSpawnSystem : ISystem
         int active = vehicles.CalculateEntityCountWithoutFiltering();
         int available = config.MaxVehicles - active;
         var graph = SystemAPI.GetSingleton<RoadNetwork>().Graph;
+        if (!graph.IsCreated || config.DistributedTarget <= 0) cachedGraph = default;
         if (available <= 0 || !graph.IsCreated) return;
 
         // Only sample nearby rear bumpers on ticks when a new trip is due.
         bool lateral = graph.Value.LaneChanges.Length != 0;
-        bool pickups = !gates.IsEmptyIgnoreFilter;
-        int entries = 1 + (lateral ? 1 : 0) + (pickups ? 1 : 0);
+        int missing = math.min(config.MaxVehicles, config.DistributedTarget) - active;
+        bool distribute = missing > 0;
+        bool pickups = distribute || !gates.IsEmptyIgnoreFilter;
+        int entries = 1 + (lateral ? 1 : 0) + (pickups ? 1 : 0) + (distribute ? 1 : 0);
         var bumpers = new NativeParallelMultiHashMap<int, float>(math.max(1, entries * active), state.WorldUpdateAllocator);
         var snapshot = new CheckStarts
         {
-            Bumpers = bumpers.AsParallelWriter(), Lateral = lateral, Pickups = pickups,
+            Bumpers = bumpers.AsParallelWriter(), Lateral = lateral, Pickups = pickups, Interior = distribute,
             Changes = SystemAPI.GetComponentLookup<VehicleLaneChange>(true),
             Routes = SystemAPI.GetBufferLookup<RouteLane>(true), MaxLength = config.VehicleLength
         }.ScheduleParallel(state.Dependency);
@@ -64,14 +81,18 @@ public partial struct VehicleSpawnSystem : ISystem
         state.Dependency = new SpawnTrips
         {
             Graph = graph, Bumpers = bumpers, MinGap = config.MinGap, Available = available,
+            Starts = starts, Missing = missing, Distributed = config.DistributedTarget > 0,
+            Rebuild = distribute && graph != cachedGraph,
             LoopEvery = config.LoopEvery,
             Gates = SystemAPI.GetBufferLookup<DepartureGate>(),
+            Parking = SystemAPI.GetBufferLookup<AmbientBay>(true),
             Orders = SystemAPI.GetBufferLookup<VehicleOrder>(),
             Entities = SystemAPI.GetEntityStorageInfoLookup(),
             Bays = SystemAPI.GetComponentLookup<ParkingBay>(),
             Commands = SystemAPI.GetSingleton<EndFixedStepSimulationEntityCommandBufferSystem.Singleton>()
                 .CreateCommandBuffer(state.WorldUnmanaged)
         }.Schedule(snapshot);
+        if (distribute) cachedGraph = graph;
     }
 
     [BurstCompile, WithAll(typeof(Car))]
@@ -81,7 +102,7 @@ public partial struct VehicleSpawnSystem : ISystem
         [ReadOnly] public ComponentLookup<VehicleLaneChange> Changes;
         [ReadOnly] public BufferLookup<RouteLane> Routes;
         public float MaxLength;
-        public bool Lateral, Pickups;
+        public bool Lateral, Pickups, Interior;
 
         void Execute(Entity entity, in VehicleState vehicle, in VehicleSize size)
         {
@@ -89,7 +110,13 @@ public partial struct VehicleSpawnSystem : ISystem
             Bumpers.Add(vehicle.LaneId, rear);
             // A pickup must not materialize ahead of a committed vehicle leaving a junction.
             if (Pickups && Routes.TryGetBuffer(entity, out var route) && (uint)(vehicle.RouteIndex + 1) < route.Length)
+            {
                 Bumpers.Add(~route[vehicle.RouteIndex + 1].LaneId, 0);
+                // A grant can be issued after this snapshot. Reserve the lane
+                // beyond the connector as well as the next lane itself.
+                if (Interior && vehicle.RouteIndex + 2 < route.Length)
+                    Bumpers.Add(~route[vehicle.RouteIndex + 2].LaneId, 0);
+            }
             if (Lateral && Changes.TryGetComponent(entity, out var change) && change.Active)
                 Bumpers.Add(change.TargetLane, rear);
         }
@@ -102,8 +129,12 @@ public partial struct VehicleSpawnSystem : ISystem
         [ReadOnly] public NativeParallelMultiHashMap<int, float> Bumpers;
         public float MinGap;
         public int Available, LoopEvery;
+        public NativeList<InteriorStart> Starts;
+        public int Missing;
+        public bool Rebuild, Distributed;
         public EntityCommandBuffer Commands;
         public BufferLookup<DepartureGate> Gates;
+        [ReadOnly] public BufferLookup<AmbientBay> Parking;
         public BufferLookup<VehicleOrder> Orders;
         [ReadOnly] public EntityStorageInfoLookup Entities;
         public ComponentLookup<ParkingBay> Bays;
@@ -114,11 +145,15 @@ public partial struct VehicleSpawnSystem : ISystem
             int boundaries = graph.Entrances.Length;
             bool bookings = Gates.TryGetBuffer(owner, out var gates) && gates.Length >= boundaries;
             int count = bookings ? gates.Length : boundaries;
+            bool local = Parking.TryGetBuffer(owner, out var parking) && parking.Length == graph.Lanes.Length;
+            int interiorQuota = local ? 8 : 2;
+            bool opening = demand.LastId == 0;
+            int added = 0;
             bool hasLoop = LoopEvery > 0 && graph.ClockwiseLoop.Length > 1 &&
                 (uint)graph.LoopExit < (uint)graph.Lanes.Length && graph.LoopEntrance != graph.LoopExit;
             // Open with one car per approach, then stagger arrivals.
-            int budget = demand.LastId == 0 && boundaries > 0 ? math.min(boundaries, Available) : 1;
-            if (demand.LastId == 0 && hasLoop)
+            int budget = opening && boundaries > 0 ? math.min(boundaries, Available) : 1;
+            if (opening && hasLoop)
             {
                 // Keep the first lap visible even with a one-car budget.
                 for (int i = 0; i < boundaries; ++i)
@@ -147,8 +182,13 @@ public partial struct VehicleSpawnSystem : ISystem
                     order = PeekOrder(ref gates.ElementAt(entrance), validStart);
                 bool booked = order.Requester != Entity.Null;
                 if (!booked && curb) continue;
+                // Keep space for bookings. Otherwise the boundary queue alone
+                // refills the cap, draining the rest of the grid after startup.
+                if (!booked && !opening && Distributed && Starts.Length > 0 &&
+                    (Missing <= 0 || demand.InteriorDepartures < interiorQuota)) continue;
                 if (!validStart || (booked && (uint)order.DestinationLane >= (uint)graph.Lanes.Length) ||
-                    !TryModel(prefabs, id, order.Bay, out var prefab, out float scale))
+                    !TryModel(prefabs, id, order.Bay, out var prefab, out float scale,
+                        compact: Distributed && viaLoop && !booked))
                 {
                     if (booked)
                     {
@@ -171,39 +211,205 @@ public partial struct VehicleSpawnSystem : ISystem
                 if (destination < 0) continue;
                 if (booked) TakeOrder(ref gates.ElementAt(entrance), order.Bay);
                 if (onApproach) ++demand.LoopApproachCount;
-                var entity = Commands.Instantiate(prefab.Value);
-                if (graph.LaneChanges.Length != 0) Commands.AddComponent<VehicleLaneChange>(entity);
-                if (booked) Commands.AddComponent(entity, new VehicleRequester { Value = order.Requester, Bay = order.Bay });
                 float distance = curb ? graph.Lanes[start].Length * 0.5f : 0;
-                VehiclePose.Sample(ref graph, start, distance, out var position, out var rotation);
-                Commands.SetComponent(entity, LocalTransform.FromPositionRotationScale(position, rotation, scale));
-                if (scale != 1f)
-                    Commands.SetComponent(entity, new VehicleSize
-                    {
-                        Length = prefab.Length * scale, Width = prefab.Width * scale
-                    });
-                Commands.SetComponent(entity, new VehicleState { LaneId = start, Distance = distance });
-                Commands.SetComponent(entity, new VehicleTrip
+                Spawn(ref graph, prefab, scale, distance, new VehicleTrip
                 {
                     StartLane = start, DestinationLane = destination, Id = id, Status = TripStatus.Pending,
                     ViaLoop = (byte)(viaLoop ? 1 : 0), StopAtCurb = (byte)(order.Bay == Entity.Null ? 0 : 1)
-                });
+                }, order);
                 demand.LastId = id;
+                if (!booked) demand.InteriorDepartures = 0;
+                ++added;
                 --budget;
             }
+            if (Rebuild) BuildStarts(ref graph);
+            if (Missing <= added || Starts.Length == 0) return;
+            // Always serve the normal departure queue first. After the initial
+            // fill admit at most one extra car per interval into a clear tile.
+            int fill = opening ? Missing - added : 1;
+            int attempts = opening ? Starts.Length : math.min(32, Starts.Length);
+            for (int i = 0; i < attempts && fill > 0; ++i)
+            {
+                if ((uint)demand.NextInterior >= (uint)Starts.Length) demand.NextInterior = 0;
+                var slot = Starts[demand.NextInterior++];
+                if (Bumpers.ContainsKey(slot.Lane) || Bumpers.ContainsKey(~slot.Lane) ||
+                    (bookings && HasPickup(gates, boundaries, slot.Lane))) continue;
+                uint id = demand.LastId == uint.MaxValue ? 1 : demand.LastId + 1;
+                if (!TryModel(prefabs, id, Entity.Null, out var prefab, out float scale, compact: true)) break;
+                var lane = graph.Lanes[slot.Lane];
+                float half = 0.5f * prefab.Length * scale;
+                float middle = 0.5f * lane.Length;
+                if (!(half > 0 && half + MinGap < middle)) continue;
+                // Vary the position without ever projecting a bumper across a seam.
+                float offset = math.min(2f, middle - half - MinGap);
+                float distance = middle + offset * Random.CreateFromIndex(id - 1).NextFloat();
+                if (!RoomAhead(ref graph, lane, distance + half + MinGap)) continue;
+                int destination = slot.Exit;
+                Entity bay = Entity.Null;
+                if (local && CurbParking.ScaleFor(prefab) > 0f)
+                    bay = ReserveNearby(ref graph, parking, slot.Lane, id, ref destination);
+                Spawn(ref graph, prefab, scale, distance, new VehicleTrip
+                {
+                    StartLane = slot.Lane, DestinationLane = destination, Id = id, Status = TripStatus.Pending,
+                    StopAtCurb = (byte)(bay == Entity.Null ? 0 : 1)
+                }, new VehicleOrder { Bay = bay });
+                demand.LastId = id;
+                demand.InteriorDepartures = math.min(interiorQuota, demand.InteriorDepartures + 1);
+                --fill;
+            }
+            if (fill > 0) demand.InteriorDepartures = interiorQuota;
+        }
+
+        // Choose a nearby destination by following actual outbound links. Bound
+        // the search and leave the known reachable exit as a fallback. The normal
+        // routing job will choose the path, accounting for live congestion.
+        Entity ReserveNearby(ref RoadGraph graph, DynamicBuffer<AmbientBay> parking,
+            int start, uint id, ref int destination)
+        {
+            var random = Random.CreateFromIndex(id - 1);
+            for (int attempt = 0; attempt < 4; ++attempt)
+            {
+                int next = start;
+                int minimum = random.NextInt(2, 6);
+                for (int hop = 1; hop <= 10; ++hop)
+                {
+                    var lane = graph.Lanes[next];
+                    if (lane.SuccessorCount == 0 || lane.FirstSuccessor < 0 ||
+                        lane.FirstSuccessor > graph.Successors.Length - lane.SuccessorCount) break;
+                    next = graph.Successors[lane.FirstSuccessor + random.NextInt(lane.SuccessorCount)];
+                    if ((uint)next >= (uint)parking.Length || next == start ||
+                        !VehicleRouteSearch.TryTravelTime(ref graph, graph.Lanes[next], out _)) break;
+                    if (hop < minimum) continue;
+                    var bay = parking[next].Value;
+                    if (bay == Entity.Null || !Bays.TryGetComponent(bay, out var space) || space.Reserved) continue;
+                    Bays[bay] = new ParkingBay { Reserved = true };
+                    destination = next;
+                    return bay;
+                }
+            }
+            return Entity.Null;
+        }
+
+        void Spawn(ref RoadGraph graph, in TrafficPrefab prefab, float scale, float distance,
+            in VehicleTrip trip, in VehicleOrder order)
+        {
+            var entity = Commands.Instantiate(prefab.Value);
+            if (graph.LaneChanges.Length != 0) Commands.AddComponent<VehicleLaneChange>(entity);
+            if (order.Requester != Entity.Null || order.Bay != Entity.Null)
+                Commands.AddComponent(entity, new VehicleRequester { Value = order.Requester, Bay = order.Bay });
+            VehiclePose.Sample(ref graph, trip.StartLane, distance, out var position, out var rotation);
+            Commands.SetComponent(entity, LocalTransform.FromPositionRotationScale(position, rotation, scale));
+            if (scale != 1f)
+                Commands.SetComponent(entity, new VehicleSize
+                {
+                    Length = prefab.Length * scale, Width = prefab.Width * scale
+                });
+            Commands.SetComponent(entity, new VehicleState { LaneId = trip.StartLane, Distance = distance });
+            Commands.SetComponent(entity, trip);
+        }
+
+        static bool HasPickup(in DynamicBuffer<DepartureGate> gates, int boundaries, int lane)
+        {
+            for (int i = boundaries; i < gates.Length; ++i)
+                if (gates[i].Lane == lane) return true;
+            return false;
+        }
+
+        bool RoomAhead(ref RoadGraph graph, RoadLane lane, float required)
+        {
+            for (int i = 0; i < lane.SuccessorCount; ++i)
+                if (!HasRoom(graph.Successors[lane.FirstSuccessor + i], required - lane.Length)) return false;
+            return true;
+        }
+
+        // One reverse breadth-first search per graph, seeded with all valid
+        // exits. The router still chooses the actual trip using live costs.
+        void BuildStarts(ref RoadGraph graph)
+        {
+            Starts.Clear();
+            int count = graph.Lanes.Length;
+            if (count == 0 || graph.Exits.Length == 0) return;
+            using var incoming = new NativeParallelMultiHashMap<int, int>(graph.Successors.Length, Allocator.Temp);
+            using var queue = new NativeList<int>(count, Allocator.Temp);
+            var exits = new NativeArray<int>(count, Allocator.Temp); // exit + 1, zero for unreachable
+            var reserved = new NativeArray<byte>(count, Allocator.Temp);
+            for (int id = 0; id < count; ++id)
+            {
+                var lane = graph.Lanes[id];
+                if (lane.FirstSuccessor < 0 || lane.FirstSuccessor > graph.Successors.Length - lane.SuccessorCount ||
+                    !VehicleRouteSearch.TryTravelTime(ref graph, lane, out _)) continue;
+                for (int j = 0; j < lane.SuccessorCount; ++j)
+                {
+                    int next = graph.Successors[lane.FirstSuccessor + j];
+                    if ((uint)next < (uint)count) incoming.Add(next, id);
+                }
+            }
+            for (int i = 0; i < graph.Exits.Length; ++i)
+            {
+                int end = graph.Exits[i];
+                if ((uint)end >= (uint)count || exits[end] != 0 ||
+                    !VehicleRouteSearch.TryTravelTime(ref graph, graph.Lanes[end], out _)) continue;
+                exits[end] = end + 1;
+                queue.Add(end);
+            }
+            for (int head = 0; head < queue.Length; ++head)
+            {
+                int current = queue[head];
+                foreach (int previous in incoming.GetValuesForKey(current))
+                {
+                    if (exits[previous] != 0) continue;
+                    exits[previous] = exits[current];
+                    queue.Add(previous);
+                }
+            }
+            for (int i = 0; i < graph.Entrances.Length; ++i)
+            {
+                int lane = graph.Entrances[i];
+                if ((uint)lane < (uint)count) reserved[lane] = 1;
+            }
+            // A lateral move can begin later in this tick. Neither side of
+            // that move is eligible for a deferred mid-lane spawn.
+            for (int i = 0; i < graph.LaneChanges.Length; ++i)
+            {
+                var link = graph.LaneChanges[i];
+                if ((uint)link.From < (uint)count) reserved[link.From] = 1;
+                if ((uint)link.To < (uint)count) reserved[link.To] = 1;
+            }
+            for (int id = 0; id < count; ++id)
+            {
+                int end = exits[id] - 1;
+                if (end < 0 || end == id || reserved[id] != 0) continue;
+                var lane = graph.Lanes[id];
+                if (graph.Roads[lane.RoadIndex].Type != RoadAuthoring.RoadType.Straight ||
+                    lane.SampleCount < 2 || lane.FirstSample < 0 ||
+                    lane.FirstSample > graph.Samples.Length - lane.SampleCount) continue;
+                Starts.Add(new InteriorStart { Lane = id, Exit = end });
+            }
+            // A partial opening wave must cover the city even when the baker
+            // stores adjacent tiles consecutively. Keep the order reproducible.
+            var random = Random.CreateFromIndex((uint)count);
+            for (int i = Starts.Length - 1; i > 0; --i)
+            {
+                int j = random.NextInt(i + 1);
+                var slot = Starts[i];
+                Starts[i] = Starts[j];
+                Starts[j] = slot;
+            }
+            exits.Dispose();
+            reserved.Dispose();
         }
 
         bool TryModel(in DynamicBuffer<TrafficPrefab> prefabs, uint id, Entity bay,
-            out TrafficPrefab prefab, out float scale)
+            out TrafficPrefab prefab, out float scale, bool compact = false)
         {
             prefab = default;
             scale = 1f;
             if (prefabs.Length == 0 || (bay != Entity.Null && !Bays.HasComponent(bay))) return false;
             int first = (int)((id - 1) % (uint)prefabs.Length);
-            for (int n = 0; n < prefabs.Length; ++n)
+            for (int n = 0; n < (compact ? 2 : 1) * prefabs.Length; ++n)
             {
                 prefab = prefabs[(first + n) % prefabs.Length];
-                if (bay != Entity.Null) scale = CurbParking.ScaleFor(prefab);
+                scale = bay != Entity.Null || (compact && n < prefabs.Length) ? CurbParking.ScaleFor(prefab) : 1f;
                 if (scale > 0f && prefab.Value != Entity.Null && Entities.Exists(prefab.Value)) return true;
             }
             return false;

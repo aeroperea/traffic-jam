@@ -4317,18 +4317,20 @@ MonoBehaviour:
   - {fileID: 1646179191866811591, guid: 7be55f8955159c9498032289a59e2dd4, type: 3}
   - {fileID: 6509396799067124126, guid: 477995dd60e05f7458f2bd1f3f4487ab, type: 3}
   - {fileID: 2399797752591457024, guid: 22334296b7705e84e931af173e9cb49c, type: 3}
-  maxVehicles: 64
-  spawnInterval: 0.65
-  loopEvery: 2
-  cruiseSpeed: 10
+  maxVehicles: 96
+  distributedTarget: 88
+  localParking: 1
+  spawnInterval: 0.25
+  loopEvery: 1
+  cruiseSpeed: 12
   acceleration: 3.5
   braking: 6
   vehicleLength: 5.5
-  minGap: 2.5
-  greenSeconds: 7
+  minGap: 1.8
+  greenSeconds: 19
   yellowSeconds: 2
   clearanceSeconds: 1
-  walkSeconds: 2
+  walkSeconds: 19
   allowRightOnRed: 1
 --- !u!114 &1169744071
 MonoBehaviour:

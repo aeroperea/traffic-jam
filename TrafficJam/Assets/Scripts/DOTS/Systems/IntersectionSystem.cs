@@ -17,9 +17,31 @@ public struct JunctionSignal : IComponentData
     public uint RightOnRedTripId;
     public float StartOffsetSeconds, Remaining;
     public SignalPhase Phase;
-    public bool WalkRequested, WalkOccupied;
-    public bool WalkOpen => Phase == SignalPhase.Walk && Remaining > 0;
-    public bool PedestriansActive => Phase == SignalPhase.Walk || WalkOccupied;
+    public const byte NorthSouthArms = (1 << (int)RoadDirection.North) | (1 << (int)RoadDirection.South);
+    public const byte EastWestArms = (1 << (int)RoadDirection.East) | (1 << (int)RoadDirection.West);
+    const byte AllArms = NorthSouthArms | EastWestArms;
+    public byte RequestedArms, OccupiedArms, VehicleArms;
+    public bool WalkRequested
+    {
+        get => RequestedArms != 0;
+        set => RequestedArms = value ? AllArms : (byte)0;
+    }
+    public bool WalkOccupied
+    {
+        get => OccupiedArms != 0;
+        set => OccupiedArms = value ? AllArms : (byte)0;
+    }
+
+    // A north-south green allows walking across the east and west arms.
+    // The explicit Walk phase remains available for manually controlled signals.
+    byte ParallelArms => Phase == SignalPhase.NorthSouthGreen ? EastWestArms :
+        Phase == SignalPhase.EastWestGreen ? NorthSouthArms :
+        Phase == SignalPhase.Walk ? AllArms : (byte)0;
+    public bool WalkClearing { get; private set; }
+    public byte OpenArms => Remaining > 0 && !WalkClearing ? (byte)(ParallelArms & ~VehicleArms) : (byte)0;
+    public byte ProtectedArms => (byte)(OccupiedArms | (RequestedArms & OpenArms));
+    public bool WalkOpen => OpenArms != 0;
+    public bool PedestriansActive => Phase == SignalPhase.Walk || ProtectedArms != 0;
     byte started;
 
     public bool HasGrant(uint id) => id != 0 && (id == OccupantTripId || id == SecondTripId);
@@ -38,6 +60,7 @@ public struct JunctionSignal : IComponentData
 
     public void Advance(float dt, in TrafficSettings settings, bool entering, bool occupied)
     {
+        VehicleArms = 0;
         if (started == 0)
         {
             started = 1;
@@ -45,23 +68,19 @@ public struct JunctionSignal : IComponentData
         }
 
         Remaining = math.max(0, Remaining - dt);
+        // Start WALK with the parallel green, then leave a clearance interval
+        // for people already in the street. Turns still wait on occupied arms.
+        WalkClearing = Phase != SignalPhase.Walk && settings.WalkSeconds > 0f &&
+            Remaining < settings.GreenSeconds - settings.WalkSeconds;
         if (Remaining > 0) return;
 
-        // Finish any committed entry before yellow. Keep all-red until the rear clears.
-        if (entering || (occupied && NorthSouth == LightState.Red && EastWest == LightState.Red))
+        // Close admission at yellow. Both the last rear bumper and the slowest
+        // pedestrian must clear before the perpendicular traffic gets green.
+        if (entering || ((occupied || WalkOccupied) && NorthSouth == LightState.Red && EastWest == LightState.Red))
             return;
-
-        // Admit pedestrians only after both vehicle phases and a clear junction.
-        // The timer closes admission. The last pedestrian controls clearance.
-        if (Phase == SignalPhase.AllRedToNorthSouth && WalkRequested && settings.WalkSeconds > 0f)
-        {
-            Phase = SignalPhase.Walk;
-            Remaining = settings.WalkSeconds;
-            return;
-        }
-        if (WalkOccupied) return;
         Phase = Phase == SignalPhase.Walk || Phase == SignalPhase.AllRedToNorthSouth
             ? SignalPhase.NorthSouthGreen : Phase + 1;
+        WalkClearing = false;
         if (NorthSouth == LightState.Green || EastWest == LightState.Green)
             Remaining = settings.GreenSeconds;
         else if (NorthSouth == LightState.Yellow || EastWest == LightState.Yellow)

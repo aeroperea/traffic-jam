@@ -71,6 +71,64 @@ public class RightOnRedTests
         return em.GetComponentData<JunctionSignal>(junction);
     }
 
+    [TestCase(1)] // East to north, right turn on green
+    [TestCase(7)] // East to south, left turn on green
+    public void GreenTurnYieldsToItsExitEvenBeforeTheWalkerStepsOffTheCurb(int connector)
+    {
+        var turn = AddCar(1, 0, 0, connector, 2);
+        var exit = connector == 1 ? RoadDirection.North : RoadDirection.South;
+        byte bit = (byte)(1 << (int)exit);
+        em.SetComponentData(junction, new JunctionSignal
+        {
+            RoadIndex = 1, Phase = SignalPhase.EastWestGreen, RequestedArms = bit
+        });
+        var signal = Step();
+        Assert.IsFalse(signal.HasGrant(1));
+        Assert.AreNotEqual(0, signal.OpenArms & bit);
+        Assert.AreEqual(0, em.GetComponentData<VehicleMotionLimit>(turn).MaxAdvance);
+        signal.RequestedArms = 0;
+        signal.OccupiedArms = bit;
+        em.SetComponentData(junction, signal);
+        Assert.IsFalse(Step().HasGrant(1));
+        signal.OccupiedArms = (byte)(JunctionSignal.NorthSouthArms ^ bit);
+        em.SetComponentData(junction, signal);
+        signal = Step();
+        Assert.IsTrue(signal.HasGrant(1), "The opposite crosswalk does not conflict.");
+        Assert.AreEqual(0, signal.OpenArms & bit);
+        Assert.AreNotEqual(0, signal.OpenArms & signal.OccupiedArms);
+    }
+
+    [Test]
+    public void RightOnRedYieldsToCurbRequestWhileParallelThroughTrafficContinues()
+    {
+        var car = AddCar(1, 0.75f, 0, 1, 2);
+        Assert.AreEqual(1, Step().RightOnRedTripId);
+        var signal = em.GetComponentData<JunctionSignal>(junction);
+        signal.RequestedArms = 1 << (int)RoadDirection.East;
+        em.SetComponentData(junction, signal);
+        Assert.AreEqual(0, Step().RightOnRedTripId);
+        Assert.AreEqual(0, em.GetComponentData<VehicleMotionLimit>(car).MaxAdvance);
+        AddCar(2, 0, 3, 4, 5);
+        signal = Step();
+        Assert.IsTrue(signal.HasGrant(2));
+        Assert.AreNotEqual(0, signal.OpenArms & signal.RequestedArms);
+    }
+
+    [Test]
+    public void CommittedTurnClearsBeforeReleasingOnlyItsConflictingArm()
+    {
+        var car = AddCar(1, 0.75f, 0, 1, 2);
+        var signal = Step();
+        signal.RequestedArms = JunctionSignal.EastWestArms;
+        em.SetComponentData(junction, signal);
+        em.SetComponentData(car, new VehicleState { Distance = 18.5f, Speed = 1 });
+        signal = Step();
+        Assert.IsTrue(signal.HasGrant(1));
+        Assert.AreEqual(1 << (int)RoadDirection.West, signal.OpenArms);
+        em.SetComponentData(car, new VehicleState { LaneId = 2, RouteIndex = 2, Distance = 2.1f });
+        Assert.AreEqual(JunctionSignal.EastWestArms, Step().OpenArms);
+    }
+
     [Test]
     public void GrantRequiresAContinuousThreeQuarterSecondStopAndIsExclusive()
     {

@@ -188,31 +188,53 @@ public static class RoadGraphBuilder
         // On an interior block the nearest city boundaries may require turns.
         if (feeder < 0 || exit < 0 || lanes[exit].SuccessorCount > 0)
         {
-            bool Reachable(int a, int b)
+            // The first and last tiles in sort order can be on the far side of
+            // the city. Measure both feeder legs once, including one-way streets.
+            var incoming = new List<int>[lanes.Count];
+            for (int i = 0; i < lanes.Count; ++i)
             {
+                var lane = lanes[i];
+                for (int j = 0; j < lane.SuccessorCount; ++j)
+                    (incoming[links[lane.FirstSuccessor + j]] ??= new List<int>()).Add(i);
+            }
+            int[] Distances(bool reverse)
+            {
+                var distance = new int[lanes.Count];
+                Array.Fill(distance, -1);
                 var queue = new Queue<int>();
-                var seen = new HashSet<int> { a };
-                queue.Enqueue(a);
+                distance[start] = 0;
+                queue.Enqueue(start);
                 while (queue.Count > 0)
                 {
                     int id = queue.Dequeue();
-                    if (id == b) return true;
                     var lane = lanes[id];
-                    for (int j = 0; j < lane.SuccessorCount; ++j)
+                    int count = reverse ? incoming[id]?.Count ?? 0 : lane.SuccessorCount;
+                    for (int j = 0; j < count; ++j)
                     {
-                        int next = links[lane.FirstSuccessor + j];
-                        if (seen.Add(next)) queue.Enqueue(next);
+                        int next = reverse ? incoming[id][j] : links[lane.FirstSuccessor + j];
+                        if (distance[next] >= 0) continue;
+                        distance[next] = distance[id] + 1;
+                        queue.Enqueue(next);
                     }
                 }
-                return false;
+                return distance;
             }
+            var inbound = Distances(true);
+            var outbound = Distances(false);
+            int best = int.MaxValue;
             feeder = exit = -1;
             foreach (int entry in entrances)
-                if (Reachable(entry, start)) { feeder = entry; break; }
-            if (feeder >= 0)
-                for (int i = lanes.Count - 1; i >= 0; --i)
-                    if (lanes[i].SuccessorCount == 0 && lanes[i].RoadIndex != lanes[feeder].RoadIndex &&
-                        Reachable(start, i)) { exit = i; break; }
+            {
+                if (inbound[entry] < 0 || inbound[entry] >= best) continue;
+                for (int i = 0; i < lanes.Count; ++i)
+                {
+                    if (lanes[i].SuccessorCount != 0 || lanes[i].RoadIndex == lanes[entry].RoadIndex ||
+                        outbound[i] < 0 || inbound[entry] + outbound[i] >= best) continue;
+                    best = inbound[entry] + outbound[i];
+                    feeder = entry;
+                    exit = i;
+                }
+            }
             if (exit < 0) throw new InvalidOperationException("No through route connects the circuit to the boundary.");
         }
         return path.ToArray();

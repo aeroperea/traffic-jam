@@ -54,6 +54,7 @@ public partial struct VehicleTrafficSystem : ISystem
         public byte EntrySide, ExitSide;
         public RoadDirection From => (RoadDirection)EntrySide;
         public RoadDirection To => (RoadDirection)ExitSide;
+        public byte Arms => TripId == 0 ? (byte)0 : (byte)((1 << EntrySide) | (1 << ExitSide));
         public bool Committed => Phase == ApproachPhase.Entering || Phase == ApproachPhase.Inside;
         public float Overhang => Committed ? Clearance : 0f;
     }
@@ -78,6 +79,7 @@ public partial struct VehicleTrafficSystem : ISystem
     {
         public CrossingGrant First, Second;
         public bool AllowRedStop, NorthSouthGreen;
+        public byte OccupiedArms;
 
         // Entity indices are unique within this snapshot even if a trip ID wraps.
         public bool Granted(int vehicle, int connector) =>
@@ -352,7 +354,7 @@ public partial struct VehicleTrafficSystem : ISystem
 
             signal.Advance(DeltaTime, Settings, entering, first.TripId != 0);
             // A green extended for a bumper already over the line is for clearance only.
-            bool open = !signal.PedestriansActive && signal.Remaining > 0f &&
+            bool open = signal.Remaining > 0f &&
                 (signal.NorthSouth == LightState.Green || signal.EastWest == LightState.Green);
             bool allowRed = open && Settings.AllowRightOnRed;
             // A committed turn keeps its exclusive grant even if the signal
@@ -372,9 +374,13 @@ public partial struct VehicleTrafficSystem : ISystem
             signal.OccupantTripId = first.TripId;
             signal.SecondTripId = second.TripId;
             signal.RightOnRedTripId = redTurn ? first.TripId : 0;
+            // A newly arrived walker can request priority next tick. Once a bumper
+            // is past the line, keep that particular crosswalk closed until clear.
+            signal.VehicleArms = (byte)(first.Arms | second.Arms);
             Decisions.TryAdd(signal.RoadIndex, new JunctionDecision
             {
                 First = new CrossingGrant(first), Second = new CrossingGrant(second),
+                OccupiedArms = signal.OccupiedArms,
                 AllowRedStop = allowRed, NorthSouthGreen = signal.NorthSouth == LightState.Green
             });
         }
@@ -386,7 +392,8 @@ public partial struct VehicleTrafficSystem : ISystem
             Crossing best = default;
             foreach (var car in Crossings.GetValuesForKey(signal.RoadIndex))
             {
-                if (car.Committed || signal.Allows(car.From) == onRed) continue;
+                if (car.Committed || signal.Allows(car.From) == onRed ||
+                    (signal.ProtectedArms & car.Arms) != 0) continue;
                 // A grant may need several ticks to cover the last centimetres
                 // from rest. Recheck priority and the exit until the bumper enters.
                 if (onRed && (car.Phase == ApproachPhase.Approaching || Turn(car.From, car.To) != 3 ||
@@ -503,7 +510,8 @@ public partial struct VehicleTrafficSystem : ISystem
                         Turn(from, to) == 3)
                     {
                         bool ns = from == RoadDirection.North || from == RoadDirection.South;
-                        if (ns != decision.NorthSouthGreen)
+                        if (ns != decision.NorthSouthGreen &&
+                            (decision.OccupiedArms & ((1 << (int)from) | (1 << (int)to))) == 0)
                             car.RedStopTime = math.min(RequiredRedStop, stopped + DeltaTime);
                     }
                     // A loop can revisit the same junction. Grant only this occurrence.

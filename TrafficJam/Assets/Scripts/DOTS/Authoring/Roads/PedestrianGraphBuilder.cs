@@ -70,7 +70,9 @@ public static class PedestrianGraphBuilder
                         paths.Add(new WalkSegment
                         {
                             Start = corners[k], End = corners[next], Length = math.distance(corners[k], corners[next]),
-                            Next = first + next, RoadIndex = k == 0 ? i : k == half ? other : -1
+                            Next = first + next, RoadIndex = k == 0 ? i : k == half ? other : -1,
+                            CrosswalkMask = (byte)(k == 0 ? bit : k != half ? 0 :
+                                other == i ? bit : 1 << (((int)side + 2) & 3))
                         });
                     }
                     starts.Add(first + 1);

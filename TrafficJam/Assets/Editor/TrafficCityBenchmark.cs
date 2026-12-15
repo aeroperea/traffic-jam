@@ -63,6 +63,12 @@ public static class TrafficCityBenchmark
                 foreach (int start in starts) seeds.Add(new PedestrianStart { Segment = start });
                 AddFleet(em, owner, spawner);
                 AddPlaces(em, owner, places, graph.Value.Entrances.Length);
+                if (spawner.localParking)
+                {
+                    var bays = RoadNetworkAuthoring.BuildAmbientBays(ref graph.Value, places,
+                        () => em.CreateEntity(typeof(ParkingBay)));
+                    em.AddBuffer<AmbientBay>(owner).CopyFrom(bays);
+                }
                 for (int i = 0; i < graph.Value.Roads.Length; ++i)
                 {
                     var tile = graph.Value.Roads[i];
@@ -115,7 +121,8 @@ public static class TrafficCityBenchmark
         foreach (var item in fleet) buffer.Add(item);
         em.SetComponentData(owner, new TrafficSettings
         {
-            MaxVehicles = config.maxVehicles, LoopEvery = config.loopEvery, SpawnInterval = config.spawnInterval,
+            MaxVehicles = config.maxVehicles, DistributedTarget = config.distributedTarget,
+            LoopEvery = config.loopEvery, SpawnInterval = config.spawnInterval,
             CruiseSpeed = config.cruiseSpeed, Acceleration = config.acceleration, Braking = config.braking,
             VehicleLength = maxLength, MinGap = config.minGap, GreenSeconds = config.greenSeconds,
             YellowSeconds = config.yellowSeconds, ClearanceSeconds = config.clearanceSeconds,

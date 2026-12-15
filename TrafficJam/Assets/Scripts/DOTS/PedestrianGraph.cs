@@ -21,6 +21,11 @@ public struct WalkSegment
     public int Next, RoadIndex; // A road index identifies the controlling junction, -1 is sidewalk.
     public int Alternate; // Optional turn onto an adjoining sidewalk. Zero means stay on the circuit.
     public int Straight; // Optional same-heading link across the local arm.
+    // Bit N marks a crossing across the north arm (pedestrians walk east-west).
+    public byte CrosswalkMask;
+    // For hand-built segments with no side metadata, protect both parallel tracks.
+    public byte Arms => CrosswalkMask != 0 ? CrosswalkMask :
+        math.abs(End.x - Start.x) > math.abs(End.z - Start.z) ? JunctionSignal.NorthSouthArms : JunctionSignal.EastWestArms;
 }
 
 public struct PedestrianState : IComponentData

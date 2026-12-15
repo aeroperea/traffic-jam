@@ -58,6 +58,7 @@ public struct VehicleMotion : IComponentData
 public struct TrafficSettings : IComponentData
 {
     public int MaxVehicles;
+    public int DistributedTarget;
     public int LoopEvery;
     public float SpawnInterval;
     public float CruiseSpeed, Acceleration, Braking;
@@ -77,7 +78,7 @@ public struct TrafficDemand : IComponentData
 {
     public uint LastId;
     public uint LoopApproachCount;
-    public int NextEntrance;
+    public int NextEntrance, NextInterior, InteriorDepartures;
 }
 
 // Optional FIFO per entrance. The spawner doesn't need to know who requested a trip or why.
@@ -103,6 +104,8 @@ public struct VehicleRequester : ICleanupComponentData
 }
 
 public struct ParkingBay : IComponentData { public bool Reserved; }
+// Optional lane-indexed bays for trips within the city. Null means no public parking.
+public struct AmbientBay : IBufferElementData { public Entity Value; }
 public struct ParkedVehicle : ICleanupComponentData
 {
     public Entity Bay;

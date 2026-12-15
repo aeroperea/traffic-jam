@@ -6,6 +6,10 @@ public sealed class TrafficSpawnerAuthoring : MonoBehaviour
 {
     public CarAuthoring[] carPrefabs;
     [Min(1)] public int maxVehicles = 14;
+    [Tooltip("Start with traffic across empty straight lanes and refill toward this many active vehicles. Leave room below Max Vehicles for pickups and entrances. Zero disables interior departures.")]
+    [Min(0)] public int distributedTarget;
+    [Tooltip("Allow ambient trips to park along two-way 20 metre streets. Building bays and network boundaries stay reserved.")]
+    public bool localParking;
     [Min(0.05f)] public float spawnInterval = 1.25f;
     [Tooltip("Send the first and every Nth vehicle on the loop approach around the block. Zero disables loop trips.")]
     [Min(0)] public int loopEvery;
@@ -21,7 +25,7 @@ public sealed class TrafficSpawnerAuthoring : MonoBehaviour
     [Min(1f)] public float greenSeconds = 7f;
     [Min(0.1f)] public float yellowSeconds = 2f;
     [Min(0.1f)] public float clearanceSeconds = 1f;
-    [Tooltip("Time for waiting pedestrians to start crossing. Both lights stay red until everyone clears.")]
+    [Tooltip("WALK starts with the parallel green. After this many seconds only people already crossing can finish. Set to the green duration for full-green admission.")]
     [Min(0.1f)] public float walkSeconds = 2f;
     public bool allowRightOnRed = true;
 
@@ -76,6 +80,7 @@ public sealed class TrafficSpawnerAuthoring : MonoBehaviour
             AddComponent(owner, new TrafficSettings
             {
                 MaxVehicles = authoring.maxVehicles,
+                DistributedTarget = Mathf.Clamp(authoring.distributedTarget, 0, authoring.maxVehicles),
                 LoopEvery = authoring.loopEvery,
                 SpawnInterval = authoring.spawnInterval,
                 CruiseSpeed = authoring.cruiseSpeed,

@@ -50,7 +50,10 @@ public static class CityRushCheck
                 foreach (var light in lights) byRoad.Add(light.RoadIndex, light);
                 clearance.Sample(cars, byRoad);
                 if ((frame & 7) != 0) continue;
-                trips = math.max(trips, riders.CalculateEntityCount());
+                using var bookings = riders.ToComponentDataArray<VehicleRequester>(Allocator.Temp);
+                int passengers = 0;
+                foreach (var booking in bookings) if (booking.Value != Entity.Null) ++passengers;
+                trips = math.max(trips, passengers);
                 int waiting = 0;
                 using var people = residents.ToEntityArray(Allocator.Temp);
                 using var legs = residents.ToComponentDataArray<ResidentJourney>(Allocator.Temp);

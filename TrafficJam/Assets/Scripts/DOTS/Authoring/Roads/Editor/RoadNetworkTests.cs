@@ -7,6 +7,7 @@ using Unity.Collections;
 using Unity.Entities;
 using Unity.Mathematics;
 using UnityEngine;
+using UnityEngine.EventSystems;
 using UnityEngine.SceneManagement;
 using UnityEngine.TestTools;
 using UnityEditor;
@@ -133,6 +134,108 @@ public class RoadNetworkTests
             Assert.AreEqual(0, legacy.CalculateEntityCount(), "Network roads should not duplicate the node buffers.");
             yield return CheckFleet(em, networks.GetSingletonEntity());
             yield return CityRushCheck.Run(em, networks.GetSingletonEntity());
+            yield return CheckView();
+        }
+    }
+
+    static IEnumerator CheckView()
+    {
+        var camera = Camera.main;
+        var controls = camera.GetComponent<TrafficViewControls>();
+        Assert.IsTrue(controls && controls.isActiveAndEnabled && camera.orthographic);
+        var original = camera.transform.position;
+        var bar = GameObject.Find("TrafficHUD/SafeArea/Toolbar").transform;
+        var slider = bar.Find("SpeedSlider").GetComponent<UnityEngine.UI.Slider>();
+        var button = bar.Find("CameraButton").GetComponent<UnityEngine.UI.Button>();
+        var pause = bar.Find("PauseButton").GetComponent<UnityEngine.UI.Button>();
+        Assert.IsTrue(EventSystem.current);
+        var rail = slider.handleRect.parent as RectTransform;
+        var point = rail.TransformPoint(new Vector3(rail.rect.xMin + rail.rect.width * 0.6f, rail.rect.center.y));
+        var pointer = PointAt(slider.gameObject, point);
+        Assert.IsTrue(ExecuteEvents.Execute(slider.gameObject, pointer, ExecuteEvents.pointerDownHandler));
+        ExecuteEvents.Execute(slider.gameObject, pointer, ExecuteEvents.pointerUpHandler);
+        yield return null;
+        Assert.AreEqual(3f, Time.timeScale);
+        Press(pause);
+        yield return null;
+        Assert.AreEqual(0f, Time.timeScale);
+        var world = World.DefaultGameObjectInjectionWorld;
+        double paused = world.Time.ElapsedTime;
+        Press(button);
+        yield return null;
+        Assert.IsTrue(controls.IsFlying && !camera.orthographic);
+        var centre = camera.ViewportPointToRay(new Vector3(0.5f, 0.5f));
+        Assert.IsTrue(new Plane(Vector3.up, Vector3.zero).Raycast(centre, out float hit));
+        Assert.Less(Vector3.Distance(centre.GetPoint(hit), new Vector3(120, 0, 60)), 0.5f);
+        var before = camera.transform.position;
+        controls.FlightStep(Vector3.forward, Vector2.zero, false, 0.1f);
+        Assert.Greater(Vector3.Distance(before, camera.transform.position), 0);
+        CaptureView(camera, "TrafficFlight");
+        yield return null;
+        Assert.AreEqual(paused, world.Time.ElapsedTime, "The simulation advanced during paused flight.");
+        Press(button);
+        Assert.IsTrue(camera.orthographic && !controls.IsFlying);
+        Assert.AreEqual(original, camera.transform.position);
+        Press(pause);
+        Assert.AreEqual(3f, Time.timeScale);
+        Press(bar.Find("NormalButton").GetComponent<UnityEngine.UI.Button>());
+        Assert.AreEqual(1f, Time.timeScale);
+        Debug.Log("CITY HUD slider 3x, pause, fly, map, resume and 1x passed.");
+    }
+
+    static PointerEventData PointAt(GameObject control, Vector3 point)
+    {
+        Canvas.ForceUpdateCanvases();
+        var pointer = new PointerEventData(EventSystem.current) { position = point };
+        var hits = new List<RaycastResult>();
+        EventSystem.current.RaycastAll(pointer, hits);
+        Assert.IsNotEmpty(hits, control.name);
+        Assert.AreEqual(control, hits[0].gameObject, control.name);
+        pointer.pointerPressRaycast = hits[0];
+        return pointer;
+    }
+
+    static void Press(UnityEngine.UI.Button button)
+    {
+        var rect = button.GetComponent<RectTransform>();
+        var pointer = PointAt(button.gameObject, rect.TransformPoint(rect.rect.center));
+        Assert.IsTrue(ExecuteEvents.Execute(button.gameObject, pointer, ExecuteEvents.pointerClickHandler));
+    }
+
+    // Batch mode has no Game view backbuffer. Include the overlay in a camera render
+    // for optional evidence, then restore normal uGUI presentation before the next tick.
+    static void CaptureView(Camera camera, string name)
+    {
+        if (Array.IndexOf(Environment.GetCommandLineArgs(), "-trafficCaptureViews") < 0) return;
+        var canvas = GameObject.Find("TrafficHUD").GetComponent<Canvas>();
+        var previous = RenderTexture.active;
+        var target = camera.targetTexture;
+        var mode = canvas.renderMode;
+        var worldCamera = canvas.worldCamera;
+        var plane = canvas.planeDistance;
+        var rt = RenderTexture.GetTemporary(1280, 720, 24, RenderTextureFormat.ARGB32);
+        var pixels = new Texture2D(rt.width, rt.height, TextureFormat.RGB24, false);
+        try
+        {
+            camera.targetTexture = rt;
+            canvas.renderMode = RenderMode.ScreenSpaceCamera;
+            canvas.worldCamera = camera;
+            canvas.planeDistance = 1f;
+            Canvas.ForceUpdateCanvases();
+            camera.Render();
+            RenderTexture.active = rt;
+            pixels.ReadPixels(new Rect(0, 0, rt.width, rt.height), 0, 0);
+            System.IO.File.WriteAllBytes($"Logs/{name}.png", pixels.EncodeToPNG());
+        }
+        finally
+        {
+            camera.targetTexture = target;
+            canvas.worldCamera = worldCamera;
+            canvas.planeDistance = plane;
+            canvas.renderMode = mode;
+            RenderTexture.active = previous;
+            RenderTexture.ReleaseTemporary(rt);
+            Object.Destroy(pixels);
         }
     }
 
@@ -169,6 +272,10 @@ public class RoadNetworkTests
         var queue = new List<(int lane, float distance, float length)>();
         bool stopped = false, paired = false, independent = false;
         int peak = 0, maxJunctions = 0, previousExits = 0;
+        int minFleet = int.MaxValue, movingSamples = 0, movingPeak = 0;
+        int inView = 0, movingInView = 0, samples = 0;
+        var camera = Camera.main;
+        Assert.IsTrue(camera && camera.orthographic && camera.GetComponent<TrafficViewControls>());
         var originalStep = Time.captureDeltaTime;
         try
         {
@@ -189,6 +296,8 @@ public class RoadNetworkTests
                 }
                 using var vehicles = cars.ToEntityArray(Allocator.Temp);
                 peak = math.max(peak, vehicles.Length);
+                if (frame >= 16) minFleet = math.min(minFleet, vehicles.Length);
+                int moving = 0, visible = 0;
                 Assert.LessOrEqual(vehicles.Length, settings.MaxVehicles);
                 TrafficClearanceCheck.AssertSeparated(em, vehicles);
                 pedestrians.Sample(vehicles, byRoad);
@@ -200,6 +309,16 @@ public class RoadNetworkTests
                     Assert.AreEqual(TripStatus.Driving, trip.Status);
                     var state = em.GetComponentData<VehicleState>(entity);
                     var pose = em.GetComponentData<Unity.Transforms.LocalTransform>(entity);
+                    if (state.Speed > 0.25f) ++moving;
+                    if (frame % 8 == 0)
+                    {
+                        Vector3 point = camera.WorldToViewportPoint(pose.Position);
+                        if (point.z > 0 && point.x > 0 && point.x < 1 && point.y > 0 && point.y < 1)
+                        {
+                            ++visible;
+                            if (frame >= 480 && state.Speed > 0.25f) ++movingInView;
+                        }
+                    }
                     var route = em.GetBuffer<RouteLane>(entity, true);
                     Assert.AreEqual(trip.StartLane, route[0].LaneId);
                     Assert.AreEqual(trip.DestinationLane, route[route.Length - 1].LaneId);
@@ -252,6 +371,20 @@ public class RoadNetworkTests
                         if (trip.ViaLoop != 0) loopExits.Add(entity);
                     }
                 }
+                movingSamples += moving;
+                if (frame >= 480 && frame % 8 == 0)
+                {
+                    inView += visible;
+                    ++samples;
+                }
+                if (frame == 1440) CaptureView(camera, "TrafficAtThreeMinutes");
+                movingPeak = math.max(movingPeak, moving);
+                if (frame == 16)
+                {
+                    Debug.Log($"CITY START {vehicles.Length} cars, {visible} in view, {moving} moving.");
+                    Assert.GreaterOrEqual(visible, 10);
+                    CaptureView(camera, "TrafficMap");
+                }
                 maxJunctions = math.max(maxJunctions, active.Count);
                 if ((frame + 1) % 480 == 0)
                 {
@@ -267,6 +400,12 @@ public class RoadNetworkTests
         foreach (var car in loopExits) if (!em.Exists(car)) ++laps;
         uint spawned = em.GetComponentData<TrafficDemand>(network).LastId;
         Debug.Log($"BLOCK spawned {spawned}, peak {peak}, completed {finished}, laps {laps}, concurrent junctions {maxJunctions}, paired {paired}.");
+        Debug.Log($"CITY DENSITY minimum {minFleet}, moving mean {movingSamples / 2400f:F1}, moving peak {movingPeak}.");
+        Assert.GreaterOrEqual(minFleet, 75, "The city should stay populated after the opening wave.");
+        Assert.Greater(movingSamples, 2400 * 10, "The streets must keep moving.");
+        Debug.Log($"CITY MAP after minute one, {inView / (float)samples:F1} in view and {movingInView / (float)samples:F1} moving on average.");
+        Assert.Greater(inView, samples * 8);
+        Assert.Greater(movingInView, samples * 2);
         pedestrians.AssertCoverage();
         residents.AssertCoverage();
         Assert.GreaterOrEqual(starts.Count, 10);

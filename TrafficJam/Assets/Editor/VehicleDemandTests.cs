@@ -8,6 +8,119 @@ using Unity.Transforms;
 
 public class VehicleDemandTests
 {
+    // 0 -> 1 -> junction 2 -> 3 -> exit 4 (or 5 after a rebake).
+    // The unused exit is unreachable. Lane 6 is a pickup, 7 and 8 are lateral.
+    static BlobAssetReference<RoadGraph> DistributedGraph(int exit)
+    {
+        using var builder = new BlobBuilder(Allocator.Temp);
+        ref var graph = ref builder.ConstructRoot<RoadGraph>();
+        var roads = builder.Allocate(ref graph.Roads, 9);
+        var lanes = builder.Allocate(ref graph.Lanes, 9);
+        var samples = builder.Allocate(ref graph.Samples, 18);
+        for (int i = 0; i < 9; ++i)
+        {
+            roads[i] = new RoadTile
+            {
+                SpeedLimitKph = 36,
+                Type = i == 2 ? RoadAuthoring.RoadType.Intersection : RoadAuthoring.RoadType.Straight
+            };
+            lanes[i] = new RoadLane
+            {
+                Length = 20, RoadIndex = i, FirstSample = i * 2, SampleCount = 2,
+                FirstSuccessor = i < 4 ? i : i - 2, SuccessorCount = (ushort)(i == 4 || i == 5 ? 0 : 1)
+            };
+            samples[i * 2] = new RoadSample { Position = new float3(0, 0, i * 20) };
+            samples[i * 2 + 1] = new RoadSample { Position = new float3(0, 0, i * 20 + 20), Distance = 20 };
+        }
+        builder.Construct(ref graph.Entrances, 0);
+        builder.Construct(ref graph.Exits, exit);
+        builder.Construct(ref graph.Successors, 1, 2, 3, exit, exit, exit, exit);
+        builder.Construct(ref graph.LaneChanges, new LaneChangeLink { From = 7, To = 8 });
+        return builder.CreateBlobAssetReference<RoadGraph>(Allocator.Persistent);
+    }
+
+    [TestCase(0, 4, 1)]
+    [TestCase(2, 4, 2)]
+    [TestCase(10, 2, 2)]
+    [TestCase(10, 4, 3)]
+    public void DistributedStartsRespectCapacityAndKeepJunctionsPickupsAndMergesClear(
+        int target, int capacity, int expected)
+    {
+        using var graph = DistributedGraph(4);
+        using var replacement = DistributedGraph(5);
+        using var world = new World("Distributed starts");
+        world.SetTime(new TimeData(1, 1));
+        var em = world.EntityManager;
+        var end = world.GetOrCreateSystemManaged<EndFixedStepSimulationEntityCommandBufferSystem>();
+        var spawn = world.CreateSystem<VehicleSpawnSystem>();
+        var routing = world.CreateSystem<VehicleRoutingSystem>();
+        var model = em.CreateEntity(typeof(Prefab), typeof(Car), typeof(VehicleTrip),
+            typeof(VehicleSize), typeof(VehicleState), typeof(LocalTransform), typeof(RouteLane),
+            typeof(NeedsVehicleRoute));
+        em.SetComponentData(model, new VehicleSize { Length = 6, Width = 3 });
+        var owner = em.CreateEntity(typeof(RoadNetwork), typeof(TrafficDemand), typeof(TrafficPrefab),
+            typeof(TrafficSettings), typeof(DepartureGate));
+        em.SetComponentData(owner, new RoadNetwork { Graph = graph });
+        em.SetComponentData(owner, new TrafficSettings
+        {
+            MaxVehicles = capacity, DistributedTarget = target, MinGap = 2.5f, VehicleLength = 6
+        });
+        em.GetBuffer<TrafficPrefab>(owner).Add(new TrafficPrefab { Value = model, Width = 3, Length = 6 });
+        var gates = em.GetBuffer<DepartureGate>(owner);
+        gates.Add(new DepartureGate { Lane = 0 });
+        gates.Add(new DepartureGate { Lane = 6 });
+        using var cars = em.CreateEntityQuery(typeof(Car));
+        void Spawn()
+        {
+            spawn.Update(world.Unmanaged);
+            end.Update();
+        }
+        Spawn();
+        routing.Update(world.Unmanaged);
+        em.CompleteAllTrackedJobs();
+        using var initial = cars.ToEntityArray(Allocator.Temp);
+        Assert.AreEqual(expected, initial.Length);
+        var byLane = new Entity[9];
+        foreach (var car in initial)
+        {
+            var state = em.GetComponentData<VehicleState>(car);
+            var trip = em.GetComponentData<VehicleTrip>(car);
+            Assert.AreEqual(TripStatus.Driving, trip.Status);
+            Assert.AreEqual(4, trip.DestinationLane);
+            Assert.AreEqual(Entity.Null, byLane[state.LaneId]);
+            byLane[state.LaneId] = car;
+            if (state.LaneId == 0)
+            {
+                Assert.AreEqual(1u, trip.Id);
+                Assert.AreEqual(0f, state.Distance);
+                continue;
+            }
+            Assert.IsTrue(state.LaneId == 1 || state.LaneId == 3);
+            Assert.That(state.Distance, Is.InRange(10f, 12f));
+            Assert.LessOrEqual(em.GetComponentData<VehicleSize>(car).Length, 5f);
+        }
+        Assert.AreNotEqual(Entity.Null, byLane[0]);
+        if (expected != 3) return;
+
+        // The incoming car reserves the tile after its junction. Replenish
+        // only once the entire approach has cleared, using the current graph.
+        em.DestroyEntity(byLane[3]);
+        Spawn();
+        Assert.AreEqual(2, cars.CalculateEntityCount());
+        em.DestroyEntity(byLane[1]);
+        em.SetComponentData(owner, new RoadNetwork { Graph = replacement });
+        Spawn();
+        using var refreshed = cars.ToEntityArray(Allocator.Temp);
+        Assert.AreEqual(2, refreshed.Length);
+        foreach (var car in refreshed)
+        {
+            if (car == byLane[0]) continue;
+            var trip = em.GetComponentData<VehicleTrip>(car);
+            Assert.AreEqual(3, trip.StartLane);
+            Assert.AreEqual(5, trip.DestinationLane);
+        }
+    }
+
     [TestCase(0)]
     [TestCase(1)]
     [TestCase(2)]

@@ -14,30 +14,62 @@ public class PedestrianMovementTests
     BlobAssetReference<PedestrianGraph> graph;
 
     [Test]
-    public void WalkWaitsForClearanceAndClosesAdmissionBeforeResumingTraffic()
+    public void WalkRunsWithParallelGreenAndClearsBeforeTheOtherGreen()
     {
-        var settings = new TrafficSettings { GreenSeconds = 1, YellowSeconds = 1, ClearanceSeconds = 1, WalkSeconds = 2 };
+        var settings = new TrafficSettings { GreenSeconds = 2, YellowSeconds = 1, ClearanceSeconds = 1, WalkSeconds = 1 };
         var signal = new JunctionSignal { WalkRequested = true };
-        for (int i = 0; i < 5; ++i) signal.Advance(1f, settings, false, false);
-        Assert.AreEqual(SignalPhase.AllRedToNorthSouth, signal.Phase);
-
-        signal.Advance(1f, settings, false, true);
-        Assert.IsFalse(signal.WalkOpen, "A truck is still clearing.");
-        signal.Advance(0.1f, settings, false, false);
-        Assert.IsTrue(signal.WalkOpen);
-        Assert.AreEqual(LightState.Red, signal.NorthSouth);
-        Assert.AreEqual(LightState.Red, signal.EastWest);
-
-        signal.WalkOccupied = true;
-        signal.Advance(2f, settings, false, false);
+        signal.Advance(1f, settings, false, false);
+        Assert.AreEqual(LightState.Green, signal.NorthSouth);
+        Assert.AreEqual(JunctionSignal.EastWestArms, signal.OpenArms);
+        signal.OccupiedArms = 1 << (int)RoadDirection.East;
+        signal.Advance(1f, settings, false, false);
+        Assert.AreEqual(LightState.Yellow, signal.NorthSouth);
         Assert.IsFalse(signal.WalkOpen);
         Assert.IsTrue(signal.PedestriansActive);
-        signal.Advance(10f, settings, false, false);
-        Assert.IsTrue(signal.PedestriansActive, "Clearance must wait for the slowest walker.");
+        signal.Advance(1f, settings, false, false);
+        signal.Advance(5f, settings, false, false);
+        Assert.AreEqual(SignalPhase.AllRedToEastWest, signal.Phase, "Wait for the slowest walker.");
         signal.WalkOccupied = false;
+        signal.Advance(0.1f, settings, false, true);
+        Assert.IsFalse(signal.WalkOpen, "A truck is still clearing.");
         signal.Advance(0.1f, settings, false, false);
-        Assert.AreEqual(SignalPhase.NorthSouthGreen, signal.Phase, "Late arrivals wait for the next cycle.");
-        Assert.IsFalse(signal.PedestriansActive);
+        Assert.AreEqual(LightState.Green, signal.EastWest);
+        Assert.AreEqual(JunctionSignal.NorthSouthArms, signal.OpenArms);
+    }
+
+    [Test]
+    public void WalkAdmissionClosesWhileExistingWalkersRemainProtectedOnGreen()
+    {
+        var settings = new TrafficSettings { GreenSeconds = 20, WalkSeconds = 6 };
+        var light = new JunctionSignal { RequestedArms = JunctionSignal.EastWestArms };
+        light.Advance(5f, settings, false, false);
+        Assert.AreEqual(JunctionSignal.EastWestArms, light.OpenArms);
+        light.OccupiedArms = 1 << (int)RoadDirection.West;
+        light.Advance(2f, settings, false, false);
+        Assert.IsTrue(light.WalkClearing);
+        Assert.IsFalse(light.WalkOpen);
+        Assert.AreEqual(light.OccupiedArms, light.ProtectedArms);
+        Assert.AreEqual(LightState.Green, light.NorthSouth);
+        light.OccupiedArms = 0;
+        Assert.AreEqual(0, light.ProtectedArms);
+    }
+
+    [Test]
+    public void EastboundWalkerWaitsForEastWestGreenAndFinishesOnYellow()
+    {
+        var walker = Walker(1);
+        var light = Signal(23, 1);
+        void Phase(SignalPhase phase)
+        {
+            em.SetComponentData(light, new JunctionSignal { RoadIndex = 23, Phase = phase, Remaining = 1 });
+            Move(0.5f);
+        }
+        Phase(SignalPhase.NorthSouthGreen);
+        AssertWalker(walker, 1, 0f, false);
+        Phase(SignalPhase.EastWestGreen);
+        AssertWalker(walker, 1, 1f, true);
+        Phase(SignalPhase.EastWestYellow);
+        AssertWalker(walker, 1, 2f, true);
     }
 
     [Test]

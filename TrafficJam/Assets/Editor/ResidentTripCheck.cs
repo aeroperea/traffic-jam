@@ -28,6 +28,7 @@ public sealed class ResidentTripCheck : IDisposable
     int trips, arrivals, earnedMeals;
     int directWalks, transfers;
     readonly HashSet<Entity> parked = new();
+    readonly HashSet<Entity> localBays = new(), localArrivals = new();
     EntityQuery bays;
 
     public ResidentTripCheck(EntityManager em, Entity network)
@@ -37,6 +38,13 @@ public sealed class ResidentTripCheck : IDisposable
         bays = em.CreateEntityQuery(ComponentType.ReadOnly<ParkedVehicle>());
         domain = em.GetComponentData<ResidentNetwork>(network).Domain;
         access = em.GetBuffer<PlaceAccess>(network, true).AsNativeArray().ToArray();
+        var publicSpaces = em.GetBuffer<AmbientBay>(network, true);
+        foreach (var place in access)
+            Assert.AreEqual(Entity.Null, publicSpaces[place.Entrance].Value, "Do not park at a pickup.");
+        foreach (var space in publicSpaces)
+            if (space.Value != Entity.Null)
+                Assert.IsTrue(em.HasComponent<ParkingBay>(space.Value) && localBays.Add(space.Value));
+        Assert.Greater(localBays.Count, 0);
         Assert.IsTrue(domain.IsCreated);
         Assert.AreEqual(domain.Value.Places.Length, access.Length);
         CheckWalkCache();
@@ -93,7 +101,8 @@ public sealed class ResidentTripCheck : IDisposable
             var bay = em.GetComponentData<ParkedVehicle>(car).Bay;
             if (!spaces.Add(bay) || !em.GetComponentData<ParkingBay>(bay).Reserved || em.HasComponent<Car>(car))
                 Assert.Fail($"Illegal parking by {car} at {bay}");
-            parked.Add(car);
+            if (localBays.Contains(bay)) localArrivals.Add(car);
+            else parked.Add(car);
         }
         foreach (var gate in em.GetBuffer<DepartureGate>(network, true))
         {
@@ -112,9 +121,17 @@ public sealed class ResidentTripCheck : IDisposable
         foreach (var car in cars)
         {
             if (!em.HasComponent<VehicleRequester>(car)) continue;
-            var person = em.GetComponentData<VehicleRequester>(car).Value;
-            if (person == Entity.Null) continue;
+            var booking = em.GetComponentData<VehicleRequester>(car);
+            var person = booking.Value;
             var trip = em.GetComponentData<VehicleTrip>(car);
+            if (!spaces.Add(booking.Bay) || !em.GetComponentData<ParkingBay>(booking.Bay).Reserved)
+                Assert.Fail($"Duplicate or unreserved bay on trip {trip.Id}");
+            if (person == Entity.Null)
+            {
+                if (trip.StopAtCurb == 0 || em.GetBuffer<AmbientBay>(network, true)[trip.DestinationLane].Value != booking.Bay)
+                    Assert.Fail($"Local trip {trip.Id} has no matching destination.");
+                continue;
+            }
             var journey = em.GetComponentData<ResidentJourney>(person);
             var state = em.GetComponentData<ResidentState>(person);
             if (journey.Status != JourneyStatus.InTransit || journey.From != state.Place ||
@@ -226,6 +243,8 @@ public sealed class ResidentTripCheck : IDisposable
         Assert.Greater(directWalks, 0);
         Assert.Greater(transfers, 0);
         Assert.Greater(parked.Count, 0);
+        UnityEngine.Debug.Log($"LOCAL PARKING {localArrivals.Count} trips to {localBays.Count} public spaces.");
+        Assert.Greater(localArrivals.Count, 0);
         Assert.AreEqual(48, people.Count, "Expected the city resident population.");
         Assert.AreEqual(Needs, satisfied, "Each need must be satisfied by a completed visit after travelling.");
         Assert.Greater(earnedMeals, 0, "No resident travelled to work, earned payment, then travelled to buy a meal.");
