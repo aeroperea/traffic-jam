@@ -8,7 +8,7 @@ using UnityEngine.Rendering;
 public sealed class TrafficStreetSurface : MonoBehaviour
 {
     [SerializeField] Shader streetShader;
-    [Tooltip("Standard 20 m straight meshes only. Special tiles keep their own entrances and sidewalks.")]
+    [Tooltip("Standard straight meshes only. Special tiles keep their own entrances and sidewalks.")]
     [SerializeField] MeshRenderer[] straightTiles;
     readonly List<MeshRenderer> replaced = new();
     World world;
@@ -41,7 +41,7 @@ public sealed class TrafficStreetSurface : MonoBehaviour
         owner = entity;
         drawn = network.Graph;
         ref var graph = ref drawn.Value;
-        if (graph.TurnBranches.Length == 0) return;
+        if (!graph.FiveLane && graph.TurnBranches.Length == 0) return;
         if (!streetShader) streetShader = Shader.Find("Universal Render Pipeline/Unlit");
         if (!streetShader) return;
 
@@ -163,6 +163,13 @@ public sealed class TrafficStreetSurface : MonoBehaviour
             var across = Vector3.Cross(Vector3.up, forward);
             Vector3 centre = tile.Center;
             var origin = centre + Vector3.up * PavementHeight - forward * (length * 0.5f);
+            if (graph.FiveLane)
+            {
+                if (tile.LaneCount < 4) return false;
+                FiveLaneStreet(ref graph, tile, origin, forward, across, length, rebuildCurb);
+                return true;
+            }
+
             int pocketA = graph.Sibling(a), pocketB = graph.Sibling(b);
             int turnsA = Movements(ref graph, a), turnsB = Movements(ref graph, b);
             float laneA = Vector3.Dot(Exit(ref graph, a) - centre, across);
@@ -214,10 +221,95 @@ public sealed class TrafficStreetSurface : MonoBehaviour
             return true;
         }
 
-        void Curb(Vector3 a, Vector3 b, Vector3 edgeA, Vector3 edgeB, Vector3 outward)
+        // A terminal T can turn the inner lane itself into a pocket. Only
+        // draw a second arrow beside it when a through path actually exists.
+        readonly struct TurnArrows
+        {
+            public readonly int Outer, Inner, Pocket;
+            public bool AtJunction => (Outer | Inner | Pocket) != 0;
+
+            public TurnArrows(ref RoadGraph graph, int outer)
+            {
+                int inner = outer + 2;
+                int pocket = graph.IsPocket(inner) ? inner : graph.Sibling(inner);
+                Outer = Movements(ref graph, outer);
+                Pocket = Movements(ref graph, pocket);
+                Inner = inner == pocket ? 0 : Movements(ref graph, inner) & ~Pocket;
+            }
+        }
+
+        const float LaneWidth = FiveLaneBaker.Spacing;
+
+        void FiveLaneStreet(ref RoadGraph graph, RoadTile tile, Vector3 start, Vector3 forward,
+            Vector3 right, float length, bool rebuildCurb)
+        {
+            var side = right * 10.5f;
+            var end = start + forward * length;
+            Quad(asphalt, start - side, end - side, end + side, start + side);
+            if (rebuildCurb)
+            {
+                Curb(start, end, side, side, right, 15f);
+                Curb(end, start, -side, -side, -right, 15f);
+            }
+
+            var a = new TurnArrows(ref graph, tile.FirstLane);
+            var b = new TurnArrows(ref graph, tile.FirstLane + 1);
+            bool shortBlock = a.AtJunction && b.AtJunction;
+            float pocketLength = FiveLaneBaker.PocketLength(shortBlock);
+            float taper = FiveLaneBaker.TaperLength(shortBlock);
+            start += Vector3.up * PaintHeight;
+            end += Vector3.up * PaintHeight;
+            FiveLaneApproach(end, forward, right, length, a, pocketLength, taper);
+            FiveLaneApproach(start, -forward, -right, length, b, pocketLength, taper);
+
+            // The first part of the entry taper is still within the inner
+            // travel lane. Leave the remainder of each turn path unhatched.
+            float reserved = pocketLength - taper * 0.3f;
+            float from = b.Pocket != 0 ? reserved : 0f;
+            float to = length - (a.Pocket != 0 ? reserved : 0f);
+            int count = Mathf.RoundToInt((to - from) / 5f);
+            var diagonal = (forward - right) * 1.3f;
+            var half = (forward + right) * 0.085f;
+            for (int i = 0; i < count; ++i)
+            {
+                var centre = start + forward * Mathf.Lerp(from, to, (i + 0.5f) / count);
+                Stroke(yellow, centre - diagonal, centre + diagonal, half);
+            }
+        }
+
+        void FiveLaneApproach(Vector3 stop, Vector3 forward, Vector3 right, float length,
+            TurnArrows moves, float pocketLength, float taper)
+        {
+            var arrow = stop - forward * 5.5f;
+            Arrow(arrow + right * (2f * LaneWidth), forward, right, moves.Outer);
+            Arrow(arrow + right * LaneWidth, forward, right, moves.Inner);
+            Arrow(arrow, forward, right, moves.Pocket);
+
+            var half = right * 0.105f;
+            var divider = stop + right * (1.5f * LaneWidth);
+            Dashes(divider - forward * length, forward, half, length, 6f);
+
+            // Each direction owns its near edge of the centre strip. The
+            // opposing edge stays yellow throughout an active turn pocket.
+            var edge = stop + right * (0.5f * LaneWidth);
+            var entry = edge - forward * (moves.Pocket != 0 ? pocketLength : 0f);
+            if (moves.Pocket == 0 || pocketLength < length)
+                Stroke(yellow, edge - forward * length, entry, half);
+            if (moves.Pocket == 0) return;
+            Dashes(entry, forward, half, taper, 3f);
+            Stroke(white, entry + forward * taper, edge - forward * 0.2f, half);
+        }
+
+        void Dashes(Vector3 start, Vector3 forward, Vector3 half, float length, float period)
+        {
+            for (float d = period * 0.25f; d < length; d += period)
+                Stroke(white, start + forward * d, start + forward * Mathf.Min(length, d + period * 0.5f), half);
+        }
+
+        void Curb(Vector3 a, Vector3 b, Vector3 edgeA, Vector3 edgeB, Vector3 outward, float halfWidth = 10f)
         {
             var rise = Vector3.up * (0.2f - PavementHeight);
-            var outer = outward * 10f + rise;
+            var outer = outward * halfWidth + rise;
             Quad(sidewalk, a + edgeA, b + edgeB, b + edgeB + rise, a + edgeA + rise);
             Quad(sidewalk, a + edgeA + rise, b + edgeB + rise, b + outer, a + outer);
         }

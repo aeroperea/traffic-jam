@@ -104,7 +104,7 @@ public sealed class CrosswalkCheck : IDisposable
                 if (DirectionByteCodec.TryUnpack(graph.Lanes[junction.FirstLane + n].DirectionKey,
                     out var to, out _) && to == side) supported = true;
             Assert.IsTrue(supported);
-            Assert.That(math.length(delta), Is.InRange(8f, 9.5f));
+            Assert.That(math.length(delta), graph.FiveLane ? Is.InRange(12f, 14f) : Is.InRange(8f, 9.5f));
             arms.Add((segment.RoadIndex, side));
         }
         Assert.AreEqual(53, arms.Count, "Expected a crosswalk across every street arm.");

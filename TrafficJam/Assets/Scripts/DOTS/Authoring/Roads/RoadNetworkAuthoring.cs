@@ -13,6 +13,9 @@ public sealed class RoadNetworkAuthoring : MonoBehaviour
     [Tooltip("Fan out into a dedicated centre left-turn pocket on eligible two-way city approaches.")]
     public bool turnPockets;
 
+    [Tooltip("Use the 30 m city layout with two continuous lanes each way and a shared centre strip for left turns. Includes turn pockets.")]
+    public bool fiveLane;
+
     [Header("Optional clockwise demo circuit")]
     [Tooltip("A straight immediately before the first right turn. The baker traces the block and finds its feeder roads.")]
     public RoadAuthoring loopStart;
@@ -37,7 +40,8 @@ public sealed class RoadNetworkAuthoring : MonoBehaviour
             if (tile.Type != RoadAuthoring.RoadType.Straight || !HasTwoCurbLanes(ref roads, tile)) continue;
             var a = roads.Lanes[tile.FirstLane];
             var b = roads.Lanes[tile.FirstLane + 1];
-            if (Mathf.Abs(a.Length - 20f) > 0.1f || Mathf.Abs(b.Length - 20f) > 0.1f ||
+            float length = roads.FiveLane ? 30f : 20f;
+            if (Mathf.Abs(a.Length - length) > 0.1f || Mathf.Abs(b.Length - length) > 0.1f ||
                 !DirectionByteCodec.TryUnpack(a.DirectionKey, out var to, out var from) ||
                 !DirectionByteCodec.TryUnpack(b.DirectionKey, out var back, out var opposite) ||
                 to != opposite || from != back || ((int)to + 2) % 4 != (int)from) continue;
@@ -51,6 +55,7 @@ public sealed class RoadNetworkAuthoring : MonoBehaviour
     // their own doors, parking bays or pickups.
     public static bool HasTwoCurbLanes(ref RoadGraph graph, RoadTile tile)
     {
+        if (graph.FiveLane) return tile.LaneCount >= 4;
         if (tile.LaneCount < 2) return false;
         for (int i = 2; i < tile.LaneCount; ++i)
             if (!graph.IsPocket(tile.FirstLane + i)) return false;
@@ -129,7 +134,10 @@ public sealed class RoadNetworkAuthoring : MonoBehaviour
         {
             if (options.places != null)
                 foreach (var place in options.places)
+                {
                     if (DependsOn(place.road)) GetComponent<Transform>(place.road);
+                    if (DependsOn(place.curbRoad)) GetComponent<Transform>(place.curbRoad);
+                }
 
             BlobAssetReference<PersonDomain> domain;
             try

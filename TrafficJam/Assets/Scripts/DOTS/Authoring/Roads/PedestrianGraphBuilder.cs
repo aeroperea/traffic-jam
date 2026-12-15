@@ -13,6 +13,11 @@ public static class PedestrianGraphBuilder
         List<int> starts, Allocator allocator)
     {
         var paths = new List<WalkSegment>();
+        float halfTile = roads.FiveLane ? 15f : 10f;
+        // Keep corner links within the avoidance horizon. Move the pair of
+        // tracks outward with the curb without widening the gap between them.
+        float inner = roads.FiveLane ? 12.25f : 8.02f;
+        float outer = roads.FiveLane ? 13.71f : 9.48f;
         for (int i = 0; i < roads.Roads.Length; ++i)
         {
             var tile = roads.Roads[i];
@@ -21,16 +26,24 @@ public static class PedestrianGraphBuilder
             for (int j = 0; j < tile.LaneCount; ++j)
             {
                 var lane = roads.Lanes[tile.FirstLane + j];
-                if (lane.SuccessorCount != 1 ||
+                if (lane.SuccessorCount == 0 ||
                     !DirectionByteCodec.TryUnpack(lane.DirectionKey, out var side, out _)) continue;
+                int id = roads.Successors[lane.FirstSuccessor];
+                if (roads.FiveLane)
+                {
+                    // Trace just one curb per arm. A turn can also lead to an
+                    // inner lane or a lane-change path of a different length.
+                    var exitTile = roads.Roads[roads.Lanes[id].RoadIndex];
+                    if (id >= exitTile.FirstLane + 2) continue;
+                }
+                else if (lane.SuccessorCount != 1) continue;
                 int bit = 1 << (int)side;
                 if ((covered & bit) != 0) continue;
                 covered |= bit;
 
                 // All turns onto this arm share the same outbound sidewalk pair.
-                int id = roads.Successors[lane.FirstSuccessor];
                 int farRoad = -1;
-                float span = 10;
+                float span = halfTile;
                 for (int n = 0; n < roads.Lanes.Length; ++n)
                 {
                     var next = roads.Lanes[id];
@@ -42,7 +55,7 @@ public static class PedestrianGraphBuilder
                     if (roads.Roads[adjacent].Type == RoadAuthoring.RoadType.Intersection)
                     {
                         farRoad = adjacent;
-                        span += 10;
+                        span += halfTile;
                         break;
                     }
                     // A fork into the left-turn pocket is still one sidewalk.
@@ -51,7 +64,7 @@ public static class PedestrianGraphBuilder
                     if (next.SuccessorCount != 2 || roads.Sibling(id) != roads.Successors[next.FirstSuccessor + 1]) break;
                     if (roads.IsPocket(id)) id = roads.Sibling(id);
                 }
-                if (span < 20 || (farRoad >= 0 && farRoad < i)) continue;
+                if (span < 2 * halfTile || (farRoad >= 0 && farRoad < i)) continue;
 
                 float3 center = tile.Center + new float3(0, height, 0);
                 float3 forward = side switch
@@ -83,9 +96,7 @@ public static class PedestrianGraphBuilder
                     if (walkersPerPath > 1) starts.Add(first + half + 1);
                 }
 
-                // The imported tiles have sidewalks between 6.8 m and 10 m from centre.
                 // Two-way paths use separate tracks on the striped area and sidewalk.
-                const float inner = 8.02f, outer = 9.48f;
                 if (farRoad >= 0)
                 {
                     Circuit(farRoad, Point(-inner, inner), Point(inner, inner),

@@ -73,7 +73,7 @@ public sealed class ResidentTripCheck : IDisposable
                 if ((from.WalkMask & (1 << j)) == 0) continue;
                 var path = routes.Value.Paths[PlaceAccess.WalkKey(i, j) - 1];
                 Assert.Greater(path.Count, 0);
-                Assert.LessOrEqual(metres, 125);
+                Assert.LessOrEqual(metres, em.GetComponentData<RoadNetwork>(network).Graph.Value.FiveLane ? 187.5f : 125f);
                 ++count;
             }
             if (Unity.Mathematics.math.distancesq(from.Door, from.Curb) <= 1) continue;

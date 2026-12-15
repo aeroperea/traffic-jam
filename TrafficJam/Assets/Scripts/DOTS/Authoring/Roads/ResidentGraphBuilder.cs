@@ -30,14 +30,25 @@ public static class ResidentGraphBuilder
             var road = place.road;
             if (!road || !road.isActiveAndEnabled || road.GetComponentInParent<RoadNetworkAuthoring>() != network)
                 throw new InvalidOperationException($"Destination {i} needs an active road in this network.");
-            if (!used.Add(road))
-                throw new InvalidOperationException($"Road '{road.name}' has more than one destination.");
+            var curbRoad = place.curbRoad ? place.curbRoad : road;
+            if (!used.Add(curbRoad))
+                throw new InvalidOperationException($"Road '{curbRoad.name}' has more than one destination.");
             gates[i] = !string.IsNullOrEmpty(place.buildingId) ? Curb(ref roads, place, paths.IsCreated) : new PlaceAccess
             {
                 Kind = place.type,
                 Entrance = BoundaryLane(ref roads, ref roads.Entrances, road, "entrance"),
                 Exit = BoundaryLane(ref roads, ref roads.Exits, road, "exit")
             };
+            if (curbRoad != road)
+            {
+                if (!paths.IsCreated || !gates[i].Curbside || !curbRoad.isActiveAndEnabled ||
+                    curbRoad.GetComponentInParent<RoadNetworkAuthoring>() != network)
+                    throw new InvalidOperationException($"Destination {i} needs a connected sidewalk to its alternate curb.");
+                var door = gates[i].Door;
+                place.road = curbRoad;
+                gates[i] = Curb(ref roads, place, true);
+                gates[i].Door = door;
+            }
             actions[i] = ActionFor(place.type, settings.activitySeconds);
             available |= actions[i].Adds;
         }
@@ -146,9 +157,10 @@ public static class ResidentGraphBuilder
                 VehiclePose.Sample(ref roads, id, lane.Length * 0.5f, out var midpoint, out var rotation);
                 float3 right = math.mul(rotation, new float3(1, 0, 0));
                 if (math.dot(building - center, right) <= 0 || lane.Length < 19.9f) continue;
-                float3 curb = center + right * 8.4f;
+                float scale = roads.FiveLane ? 1.5f : 1f;
+                float3 curb = center + right * (8.4f * scale);
                 float3 forward = math.forward(rotation);
-                float offset = math.clamp(math.dot(building - center, forward), -9f, 9f);
+                float offset = math.clamp(math.dot(building - center, forward), -9f * scale, 9f * scale);
                 return new PlaceAccess
                 {
                     Entrance = id, Exit = id, Kind = place.type, Curbside = true, Curb = curb,

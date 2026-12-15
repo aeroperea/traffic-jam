@@ -99,9 +99,13 @@ public static class RoadGraphBuilder
             lanes[i] = lane;
         }
 
-        int[] branches = network && network.turnPockets
-            ? TurnPocketBaker.Expand(tiles, ref lanes, ref samples, ref successors)
-            : null;
+        bool fiveLane = network && network.fiveLane;
+        int[] branches = null;
+        byte[] crossovers = null;
+        if (fiveLane)
+            branches = FiveLaneBaker.Expand(tiles, ref lanes, ref samples, ref successors, out crossovers);
+        else if (network && network.turnPockets)
+            branches = TurnPocketBaker.Expand(tiles, ref lanes, ref samples, ref successors);
 
         // Boundary lanes are static. Discover them once instead of scanning the
         // entire graph for each new trip.
@@ -123,16 +127,21 @@ public static class RoadGraphBuilder
         builder.Construct(ref graph.Successors, successors.ToArray());
         builder.Construct(ref graph.Entrances, starts.ToArray());
         builder.Construct(ref graph.Exits, exits.ToArray());
+        graph.FiveLane = fiveLane;
         if (branches != null) builder.Construct(ref graph.TurnBranches, branches);
-        var changes = LaneChangeBaker.FindLinks(tiles, lanes, samples);
-        if (changes.Length > 0) builder.Construct(ref graph.LaneChanges, changes);
+        if (fiveLane) builder.Construct(ref graph.CrossoverStarts, crossovers);
+        else
+        {
+            var changes = LaneChangeBaker.FindLinks(tiles, lanes, samples);
+            if (changes.Length > 0) builder.Construct(ref graph.LaneChanges, changes);
+        }
         graph.LoopEntrance = graph.LoopExit = -1;
         if (network && network.loopStart)
         {
             int tile = roads.IndexOf(network.loopStart);
             if (tile < 0 || tiles[tile].Type != RoadAuthoring.RoadType.Straight)
                 throw new InvalidOperationException("Choose an active straight in this network as the loop start.");
-            int[] loop = TraceBlock(tile, network.loopDirection, tiles, lanes, successors, starts, branches,
+            int[] loop = TraceBlock(tile, network.loopDirection, tiles, lanes, successors, starts, branches, crossovers,
                 out graph.LoopEntrance, out graph.LoopExit);
             builder.Construct(ref graph.ClockwiseLoop, loop);
         }
@@ -142,7 +151,7 @@ public static class RoadGraphBuilder
     // Trace from the authored lane by topology. Nothing in the runtime relies on
     // road names, grid spacing, scene coordinates or the order of prefab children.
     static int[] TraceBlock(int tile, RoadDirection heading, RoadTile[] tiles, List<RoadLane> lanes,
-        List<int> links, List<int> entrances, int[] branches, out int feeder, out int exit)
+        List<int> links, List<int> entrances, int[] branches, byte[] crossovers, out int feeder, out int exit)
     {
         int start = lanes.FindIndex(lane => lane.RoadIndex == tile &&
             DirectionByteCodec.TryUnpack(lane.DirectionKey, out var to, out _) && to == heading);
@@ -157,7 +166,8 @@ public static class RoadGraphBuilder
                 int candidate = links[lane.FirstSuccessor + i];
                 // A left pocket shares its sibling's street heading but cannot
                 // continue straight or take the circuit's right turn.
-                if (branches != null && branches[candidate] < 0) continue;
+                if ((branches != null && branches[candidate] < 0) ||
+                    (crossovers != null && crossovers[candidate] != 0)) continue;
                 var movement = lanes[candidate];
                 DirectionByteCodec.TryUnpack(movement.DirectionKey, out var to, out var from);
                 bool turn = turnRight && tiles[movement.RoadIndex].Type == RoadAuthoring.RoadType.Intersection;
@@ -193,8 +203,24 @@ public static class RoadGraphBuilder
         exit = start;
         for (int i = 0; i < lanes.Count && exit >= 0 && lanes[exit].SuccessorCount > 0; ++i)
             exit = Next(exit, false);
+        // On return the last right turn can feed a crossover instead of the
+        // outer lane. Pick the terminal reachable from its left pocket.
+        int returnLane = start;
+        if (crossovers != null && branches[start + 2] > 0)
+        {
+            int pocket = branches[start + 2] - 1;
+            var lastTurn = lanes[path[path.Count - 2]];
+            for (int i = 0; i < lastTurn.SuccessorCount; ++i)
+            {
+                int next = links[lastTurn.FirstSuccessor + i];
+                if (crossovers[next] == 0) continue;
+                var crossing = lanes[next];
+                if (links.IndexOf(pocket, crossing.FirstSuccessor, crossing.SuccessorCount) >= 0)
+                    returnLane = pocket;
+            }
+        }
         // On an interior block the nearest city boundaries may require turns.
-        if (feeder < 0 || exit < 0 || lanes[exit].SuccessorCount > 0)
+        if (returnLane != start || feeder < 0 || exit < 0 || lanes[exit].SuccessorCount > 0)
         {
             // The first and last tiles in sort order can be on the far side of
             // the city. Measure both feeder legs once, including one-way streets.
@@ -205,13 +231,13 @@ public static class RoadGraphBuilder
                 for (int j = 0; j < lane.SuccessorCount; ++j)
                     (incoming[links[lane.FirstSuccessor + j]] ??= new List<int>()).Add(i);
             }
-            int[] Distances(bool reverse)
+            int[] Distances(int origin, bool reverse)
             {
                 var distance = new int[lanes.Count];
                 Array.Fill(distance, -1);
                 var queue = new Queue<int>();
-                distance[start] = 0;
-                queue.Enqueue(start);
+                distance[origin] = 0;
+                queue.Enqueue(origin);
                 while (queue.Count > 0)
                 {
                     int id = queue.Dequeue();
@@ -227,8 +253,8 @@ public static class RoadGraphBuilder
                 }
                 return distance;
             }
-            var inbound = Distances(true);
-            var outbound = Distances(false);
+            var inbound = Distances(start, true);
+            var outbound = Distances(returnLane, false);
             int best = int.MaxValue;
             feeder = exit = -1;
             foreach (int entry in entrances)

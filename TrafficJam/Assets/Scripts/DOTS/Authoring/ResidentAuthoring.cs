@@ -9,6 +9,8 @@ public sealed class ResidentAuthoring : MonoBehaviour
     {
         [Tooltip("Choose a boundary tile, or an interior straight for a building pickup.")]
         public RoadAuthoring road;
+        [Tooltip("Optional pickup and parking street when the building's own curb has restricted access. The door stays on the original sidewalk.")]
+        public RoadAuthoring curbRoad;
         [Tooltip("Stable reference to the imported city building. Refresh through the Traffic menu after moving it.")]
         public string buildingId;
         public Vector3 buildingPosition;

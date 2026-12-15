@@ -72,11 +72,14 @@ public partial struct VehicleSpawnSystem : ISystem
         int missing = math.min(config.MaxVehicles, config.DistributedTarget) - active;
         bool distribute = missing > 0;
         bool pickups = distribute || !gates.IsEmptyIgnoreFilter;
-        int entries = 1 + (lateral ? 1 : 0) + (pickups ? 1 : 0) + (distribute ? 1 : 0);
+        int entries = 1 + (lateral ? 1 : 0) + (pickups ? 2 : 0);
+        // A crossover uses both ordinary lanes. No departure ever targets
+        // the diagonal itself, so two reservations per sample suffice.
+        if (graph.Value.FiveLane) entries *= 2;
         var bumpers = new NativeParallelMultiHashMap<int, float>(math.max(1, entries * active), state.WorldUpdateAllocator);
         var snapshot = new CheckStarts
         {
-            Bumpers = bumpers.AsParallelWriter(), Lateral = lateral, Pickups = pickups, Interior = distribute,
+            Graph = graph, Bumpers = bumpers.AsParallelWriter(), Lateral = lateral, Pickups = pickups,
             Changes = SystemAPI.GetComponentLookup<VehicleLaneChange>(true),
             Routes = SystemAPI.GetBufferLookup<RouteLane>(true), MaxLength = config.VehicleLength
         }.ScheduleParallel(state.Dependency);
@@ -101,24 +104,37 @@ public partial struct VehicleSpawnSystem : ISystem
     [BurstCompile, WithAll(typeof(Car))]
     partial struct CheckStarts : IJobEntity
     {
+        [ReadOnly] public BlobAssetReference<RoadGraph> Graph;
         public NativeParallelMultiHashMap<int, float>.ParallelWriter Bumpers;
         [ReadOnly] public ComponentLookup<VehicleLaneChange> Changes;
         [ReadOnly] public BufferLookup<RouteLane> Routes;
         public float MaxLength;
-        public bool Lateral, Pickups, Interior;
+        public bool Lateral, Pickups;
+
+        void Reserve(int id, float rear, bool pending)
+        {
+            var pair = Graph.Value.Crossover(id);
+            if (pair.x < 0)
+            {
+                Bumpers.Add(pending ? ~id : id, rear);
+                return;
+            }
+            Bumpers.Add(pending ? ~pair.x : pair.x, rear);
+            Bumpers.Add(pending ? ~pair.y : pair.y, rear);
+        }
 
         void Execute(Entity entity, in VehicleState vehicle, in VehicleSize size)
         {
             float rear = vehicle.Distance - 0.5f * (size.Length > 0 ? size.Length : MaxLength);
-            Bumpers.Add(vehicle.LaneId, rear);
+            Reserve(vehicle.LaneId, rear, false);
             // A pickup must not materialize ahead of a committed vehicle leaving a junction.
             if (Pickups && Routes.TryGetBuffer(entity, out var route) && (uint)(vehicle.RouteIndex + 1) < route.Length)
             {
-                Bumpers.Add(~route[vehicle.RouteIndex + 1].LaneId, 0);
+                Reserve(route[vehicle.RouteIndex + 1].LaneId, 0, true);
                 // A grant can be issued after this snapshot. Reserve the lane
                 // beyond the connector as well as the next lane itself.
-                if (Interior && vehicle.RouteIndex + 2 < route.Length)
-                    Bumpers.Add(~route[vehicle.RouteIndex + 2].LaneId, 0);
+                if (vehicle.RouteIndex + 2 < route.Length)
+                    Reserve(route[vehicle.RouteIndex + 2].LaneId, 0, true);
             }
             if (Lateral && Changes.TryGetComponent(entity, out var change) && change.Active)
                 Bumpers.Add(change.TargetLane, rear);
@@ -390,7 +406,7 @@ public partial struct VehicleSpawnSystem : ISystem
             for (int id = 0; id < count; ++id)
             {
                 int end = exits[id] - 1;
-                if (end < 0 || end == id || reserved[id] != 0 || graph.IsPocket(id)) continue;
+                if (end < 0 || end == id || reserved[id] != 0 || graph.IsPocket(id) || graph.Crossover(id).x >= 0) continue;
                 var lane = graph.Lanes[id];
                 if (graph.Roads[lane.RoadIndex].Type != RoadAuthoring.RoadType.Straight ||
                     lane.SampleCount < 2 || lane.FirstSample < 0 ||

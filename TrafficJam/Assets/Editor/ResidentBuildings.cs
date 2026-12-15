@@ -8,7 +8,7 @@ public sealed class ResidentBuildings : PropertyDrawer
     const string RefreshMenu = "Tools/Traffic/Refresh Building Connections";
     static float Line => EditorGUIUtility.singleLineHeight + EditorGUIUtility.standardVerticalSpacing;
 
-    public override float GetPropertyHeight(SerializedProperty property, GUIContent label) => 3 * Line;
+    public override float GetPropertyHeight(SerializedProperty property, GUIContent label) => 4 * Line;
 
     public override void OnGUI(Rect rect, SerializedProperty property, GUIContent label)
     {
@@ -17,6 +17,8 @@ public sealed class ResidentBuildings : PropertyDrawer
         EditorGUI.PropertyField(rect, property.FindPropertyRelative("type"), label);
         rect.y += Line;
         EditorGUI.PropertyField(rect, property.FindPropertyRelative("road"));
+        rect.y += Line;
+        EditorGUI.PropertyField(rect, property.FindPropertyRelative("curbRoad"));
         rect.y += Line;
         var id = property.FindPropertyRelative("buildingId");
         var current = Find(id.stringValue);

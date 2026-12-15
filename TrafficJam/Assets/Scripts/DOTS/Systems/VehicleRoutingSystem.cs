@@ -320,7 +320,14 @@ public struct VehicleRouteSearch : System.IDisposable
         int last = loop[loop.Length - 1];
         var feeder = network.Lanes[last];
         int pocket = network.Sibling(exitStart);
-        if (pocket >= 0 && feeder.SuccessorCount == 2 &&
+        if (network.FiveLane && loop.Length > 2)
+        {
+            // Search from the final right turn. The return straight may
+            // require a lane change to reach the centre pocket.
+            exitStart = loop[loop.Length - 2];
+            insertUntil -= 2;
+        }
+        else if (pocket >= 0 && feeder.SuccessorCount == 2 &&
             (network.Successors[feeder.FirstSuccessor] == pocket ||
              network.Successors[feeder.FirstSuccessor + 1] == pocket))
         {

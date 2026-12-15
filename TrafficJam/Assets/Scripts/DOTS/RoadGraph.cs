@@ -17,8 +17,13 @@ public struct RoadGraph
     public BlobArray<int> Entrances;
     public BlobArray<int> Exits;
     public BlobArray<LaneChangeLink> LaneChanges;
+    public bool FiveLane;
+    // A crossover records its source's local ordinal plus one. The opposite
+    // rank is implicit in the ordering of the four standard straight lanes.
+    public BlobArray<byte> CrossoverStarts;
     // Positive entries identify the pocket beside a through lane. Negative
-    // entries point back from the pocket. Store IDs plus one to reserve zero.
+    // entries point back from the pocket. A turn-only inner lane at a T
+    // has no through sibling, so it uses int.MinValue.
     public BlobArray<int> TurnBranches;
     // Optional authored circuit. Its last lane connects back to its first.
     public BlobArray<int> ClockwiseLoop;
@@ -27,8 +32,29 @@ public struct RoadGraph
     public bool IsPocket(int lane) =>
         (uint)lane < (uint)TurnBranches.Length && TurnBranches[lane] < 0;
 
-    public int Sibling(int lane) =>
-        (uint)lane < (uint)TurnBranches.Length ? math.abs(TurnBranches[lane]) - 1 : -1;
+    public int Sibling(int lane)
+    {
+        if ((uint)lane >= (uint)TurnBranches.Length) return -1;
+        int branch = TurnBranches[lane];
+        return branch == int.MinValue ? -1 : math.abs(branch) - 1;
+    }
+
+    public int OtherLane(int lane)
+    {
+        if (!FiveLane || (uint)lane >= (uint)Lanes.Length) return -1;
+        var tile = Roads[Lanes[lane].RoadIndex];
+        int index = lane - tile.FirstLane;
+        return tile.Type == RoadAuthoring.RoadType.Straight && tile.LaneCount >= 4 && (uint)index < 4
+            ? tile.FirstLane + (index ^ 2) : -1;
+    }
+
+    public int2 Crossover(int lane)
+    {
+        if (!FiveLane || (uint)lane >= (uint)CrossoverStarts.Length || CrossoverStarts[lane] == 0)
+            return new int2(-1);
+        int from = Roads[Lanes[lane].RoadIndex].FirstLane + CrossoverStarts[lane] - 1;
+        return new int2(from, OtherLane(from));
+    }
 }
 
 public struct RoadTile
