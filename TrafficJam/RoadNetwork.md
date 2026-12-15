@@ -1,0 +1,108 @@
+# Road network
+
+Open [the city demo](Assets/Scenes/SimplePoly%20City%20-%20Low%20Poly%20Assets_Demo%20Scene.unity) in Unity. **Traffic Roads** covers the imported grid from X 0 to 240 and Z 0 to 220. Sixteen junctions have independent signals. Three streets continue beyond the northern edge. The main scene holds the city meshes. Its SubScene holds the paths, signal markers and building access points. Move the meshes and their paths together.
+
+## Drive the demo
+
+Press **Play**. The camera frames the original block. Use Scene view to follow trips farther afield. The demo starts with one car per entrance and attempts a departure every 0.65 seconds, up to 64 active vehicles. All 21 vehicle models supply ambient traffic. Building trips ending at a curb use compact variants scaled to fit the space beside a passing bus. Cars leave at an outer exit or park at a building.
+
+The first circuit starts from the northwest approach, joins the block at (100, 60), turns right at (120, 60), (120, 0), (60, 0) and (60, 60), then continues to an outer exit. **Loop Every** is 2, so alternate cars from this approach take the circuit. Set it to 0 to disable demonstration laps.
+
+Edit **Traffic Roads → Road Network → Traffic Spawner Authoring** to change demand, the fleet, vehicle dynamics and signal durations. New models should have **Car Authoring**, a root MeshFilter, unit scale and local +Z forward. The baker measures the length and width around the pivot.
+
+The colored stop lines show each junction's signal. Each **Intersection Authoring** lets you offset its first north–south green. Signal phases alternate with yellow and all-red clearance intervals. Two vehicles from opposite approaches can proceed together on green when both go straight or turn right, including one of each. Left turns are exclusive. These compatibility rules assume the supplied right-hand lane geometry. Check clearances before using custom turns or wider models.
+
+## Resident goals and trips
+
+Press **Play** and open **Window → Traffic → Resident Trips**. Pick a resident to see their goal, meal funds, location, trip ID and needs. Watch a hungry resident without meal funds. They must reach a factory and finish working, then reach a food source and finish eating. A resident already at the required place starts the activity there. Time spent waiting for a car or driving does not satisfy a need.
+
+The demo has 48 residents. Every three simulated seconds, hunger rises by five, fatigue by four and boredom by three. At 100 the most urgent need becomes the goal. The resident keeps that goal through prerequisite activities. Each visit takes three seconds. A travelling resident appears as a capsule on foot and as a passenger during a car trip. Another 106 pedestrians circulate in the background.
+
+| Place | Road tile centers (X, Z) | Effect on completion |
+|---|---|---|
+| House | (160, 60), (100, 160), (200, 160), (60, 40) | Clear fatigue |
+| Factory | (220, 0) | Earn one meal payment |
+| Grocery store | (40, 120) | Spend the payment and clear hunger |
+| Restaurant | (0, 20), (100, 120), (140, 0) | Spend the payment and clear hunger |
+| Stadium | (180, 80) | Clear boredom |
+
+**Traffic Roads → Road Network → Resident Authoring** controls the population, timing and places. Assign 4–16 distinct road tiles, with all four effects represented and legal car routes in both directions. Pick a two-way straight beside each building and drag the building from the saved main scene into **Building**. The doorway is a projection of its position onto the sidewalk. The midpoint on that side of the road serves as pickup and parking. For a destination outside the map, leave **Building** empty and choose a boundary tile with one entrance and one exit.
+
+The editor stores the building's global ID and position so the SubScene can bake independently. After moving buildings, open both scenes for editing, run **Tools → Traffic → Refresh Building Connections**, check any unresolved links and save the SubScene. Reassign the road if a building has moved to a different street. Disable **Resident Authoring** to run ambient traffic on its own.
+
+The GOAP search considers place, payment, action preconditions and effects. It minimizes travel and activity time. Trips of up to 125 m by sidewalk use a direct walk. Other trips use estimated driving time, the walks to and from the curb and a configurable 20-second pickup allowance. Each building has one parking bay. The dispatcher reserves it at departure. A car shifts sideways into the bay on arrival and retires eight seconds later. The parking maneuver is instantaneous.
+
+The baker saves one byte per combination of starting place, payment and goal, 60 bytes in this demo. Live queues affect driving routes and arrival times. The activity policy is shared until rebaked. Standalone domains without this table use a search in the parallel resident job.
+
+`ResidentSystem` runs about four times per simulated second. Its two components use 12 bytes for the resident and three for the journey, before ECS bookkeeping. The city adds an eight-byte walking request. A different transport adapter can consume `ResidentJourney` requests, set them to `InTransit`, then report `Arrived` or `Failed`. Failed trips preserve location, funds and goal. On the next need tick the resident looks for another useful destination, retrying the original plan if necessary.
+
+## Pedestrians and red turns
+
+The cyan capsules follow a separate sidewalk graph. Each junction collects requests from its own curbs. If someone is waiting after the east–west clearance interval, both directions stay red while the junction empties and the walk phase runs. **Walk Seconds** controls how long new walkers may start crossing. When this window closes, late arrivals wait for the next cycle and anyone already crossing can finish. Traffic resumes after the last walker reaches the sidewalk. Empty crossings skip the pedestrian phase.
+
+With **Allow Right On Red** enabled in **Traffic Spawner Authoring**, a right-turning driver must stop within 5 cm of the line for 0.75 seconds during the other direction's green. A turn requires space beyond the junction and yields to green traffic. The controller rechecks the exit and priority until the bumper enters. The driver then keeps exclusive permission until the rear clears. No red turn starts during yellow, all-red clearance or a pedestrian phase.
+
+On **Road Network**, **Pedestrian Authoring** sets the capsule prefab, speed, pivot height and number of walkers per path. The supplied capsule is 0.7 m wide and 1.9 m high. The demo places two walkers per circuit. Disable this component to use just the vehicle simulation.
+
+The baker derives paired tracks 8.02 m and 9.48 m from the center of the supplied straight streets. Short corner links connect sidewalks and crossings, including continuous sidewalks along the closed side of a T-junction. Ambient walkers turn back at outer approaches. Resident walks use cached directed routes. The service can also route arbitrary points. A spatial grid checks nearby capsules' proposed movement and holds queues back from busy corners. Heavy demand can take several signal cycles to clear. Curves, slopes and other sidewalk layouts need their own geometry.
+
+The dispatcher groups cached walks by the actual sidewalk starting point. It checks available space once per origin and admits the oldest request first, breaking ties by entity index. The shared table stores the paths, so only active walkers need route buffers. For a standalone point-to-point walk, give an entity `WalkEndpoints` with the two world positions and a `WalkRequest` set to `Pending`. Monitor that request for `Arrived` or `Failed`. No resident or car component is required.
+
+## Inspect and extend
+
+1. Open **Traffic Roads** for editing in the Hierarchy. Select its **Road Network** root, frame it in Scene view, and enable Gizmos. The inspector displays the same graph the baker builds. Arrows show permitted travel. Blue discs mark entrances with no incoming lane. Orange discs mark exits with no successor.
+2. Drag **Two Way Straight**, **Three Way Junction** or **Four Way Junction** from [Assets/Traffic](Assets/Traffic) under the network root. Align the new instance with the corresponding mesh in world space. Local north is +Z and the three-way template has no southern arm. All templates have a 20 m footprint with lane centers 3.387 m from the centerline.
+3. For a custom piece, add **Road Authoring** and create one ordered path per allowed movement. **From** and **to** are the local boundary sides. For example, a straight lane moving along +Z enters at South and leaves at North. Several movements can share an entrance. The four-way template includes straight, left and right from each approach. It has no U-turns.
+4. Keep the first and last segments aligned with their boundary sides. Matching uses 3D distance (5 cm by default), opposing boundary directions and compatible travel tangents. Connect roads by placing their nodes together. A gap leaves open ends. Two different destination tiles matching one exit cause a validation error.
+5. **Loop Start** points to the straight at (100, 60), with **Loop Direction** set to East. The baker traces four right turns back to that lane, then finds reachable feeders. Clear the reference for a layout without a circuit.
+6. Select **Road Network** and click **Validate road network**. Expect 84 roads, 262 directed paths, 332 links, 1,146 samples, a 12-lane circuit and three open ends in each direction. Check that open ends occur only at the outside edges. Save the SubScene.
+
+The old two-path prototype on the city mesh `Road Lane_01 (9)` is disabled and preserved for reference. Edit the SubScene instance instead. The saved city test fixture checks the initial layout, so update its expected counts when you extend the network.
+
+## Read the baked graph
+
+Each enabled `RoadNetworkAuthoring` root bakes its active child roads into one `RoadNetwork` component. For a single loaded network, an ECS system can use the following pattern inside `OnUpdate`. Gate the system with `state.RequireForUpdate<RoadNetwork>()` in `OnCreate` while the SubScene streams in.
+
+```csharp
+var network = SystemAPI.GetSingleton<RoadNetwork>();
+ref var graph = ref network.Graph.Value;
+var lane = graph.Lanes[laneId];
+var road = graph.Roads[lane.RoadIndex];
+for (int i = 0; i < lane.SuccessorCount; ++i)
+{
+    int nextLaneId = graph.Successors[lane.FirstSuccessor + i];
+    // Evaluate this legal movement.
+}
+```
+
+Pass the blob reference to read-only jobs. Do not dispose a scene-owned blob or retain it past scene unload. Lane and road IDs are indices valid for that bake. Rebuild cached routes if the graph changes. Each lane uses a contiguous range starting at `FirstSample` with `SampleCount` samples. Positions are world space and distance is cumulative in metres. Speed limits are km/h. The byte key stores world cardinal sides and is not a unique lane ID. The graph contains topology and geometry. Dynamic signal phases and vehicle occupancy belong in separate runtime data.
+
+## How a trip runs
+
+The fixed-step `TrafficSimulationGroup` keeps the following stages separate.
+
+1. `RoadJourneySystem` translates place IDs into walking requests and vehicle orders. `WalkServiceSystem` dispatches a capsule once there is room at the door. It copies a shared route onto the active walker. Each vehicle pickup has a FIFO queue. `VehicleSpawnSystem` checks entry space and parking availability before taking an order. It also supplies ambient traffic and scheduled laps.
+2. `VehicleRoutingSystem` searches directed lanes in parallel across chunks and reuses scratch memory within a chunk. `NeedsVehicleRoute` marks initial requests. Every quarter second a parallel snapshot estimates queue delays per lane. One of four staggered groups can reconsider its route at a safe approach. A replacement must save both two seconds and 15% of expected time. Circuit trips, granted crossings and active lane changes are protected. Route buffers contain six inline lane indices and grow for longer journeys.
+3. `VehicleLaneChangeSystem` can reserve two parallel same-direction lanes while crossing between them over 1.5 seconds. The adjacent route must reconnect to the same planned junction exit. The imported streets have one lane per direction, so this runs on compatible custom roads. `VehicleTrafficSystem` snapshots occupants in parallel. Each `JunctionSignal` resolves its own approaches by road index. A second visit needs fresh permission. Parallel jobs compute a target speed and hard distance limit per car.
+4. `KinematicMovementSystem` proposes speed and distance. To substitute another model, disable this system and run a single replacement in `VehicleMovementGroup`. Read `VehicleState` and `VehicleMotionLimit` and write `VehicleMotion` every fixed tick. Only `VehicleProgressSystem` commits motion, follows lane samples, validates transitions and writes the pose. Missing proposals leave the car stopped.
+5. After progress, `RoadJourneySystem` checks the trip against the original request and dispatches any remaining walk from the parking bay. The resident begins the activity only after reaching the destination. `VehicleRetirementSystem` retires outer trips immediately and keeps parked vehicles visible until their bays are released.
+
+## Scaling the simulation
+
+The resident jobs, trip requests and arrivals, vehicle route searches, traffic observations, signal decisions, movement, pedestrian logic and stop-line colors run in parallel Burst jobs. A single job owns departure order, trip IDs, the vehicle cap and queue heads. Initial pedestrian placement and same-door spawn reservations also have a single writer. Structural changes play back through Unity's command buffers.
+
+The traffic snapshot groups vehicles by lane and 32 m interval. The final interval collects everything beyond 4,064 m. Maintain `TrafficSettings.VehicleLength` at least as long as the largest car, including both overhangs, so the lookup can safely skip more distant vehicles. The baker calculates this bound from the fleet. Assign each stop-line renderer to exactly one signal to keep parallel color writes independent.
+
+Close **Resident Trips** when profiling. It samples ECS data in the Editor and can cause jobs to complete early. To measure simulation costs, run `unity run . -- -nographics -executeMethod TrafficScaleBenchmark.Run -logFile Logs/TrafficBenchmark.log` with the editor closed. The benchmark uses 4,096 cars, 4,096 residents and 128 synthetic signalized intersections. One warm-up precedes seven runs of 180 fixed ticks each. The log includes workload checks, raw timings, medians and 95th percentiles. Timing covers route selection, signals, following, movement, GOAP, simulated transfers and job completion. It excludes scene rendering, spawning, pedestrian traffic and setup. Measure a representative player separately for frame rates.
+
+## Verify
+
+From the Unity project directory with the Editor closed, run `unity test . --mode EditMode --output Logs/TrafficTests.xml`. Use a graphics-capable Editor for the city's URP renderer.
+
+- The city test enters Play Mode and checks the saved graph, fleet, signal colors, entry permissions, queue spacing, concurrent crossings and completed loops over five simulated minutes. It checks for overlapping vehicle rectangles at 125 ms intervals and requires traffic to reach exits every minute.
+- The same run checks all 53 crosswalk arms. It requires pedestrians to wait and finish crossing at all 16 junctions and at least one driver to turn right on red. Every 125 ms it checks walk signals, vehicle permissions, capsule spacing, parked vehicle clearance and rendered footprints.
+- The fleet job test runs 4,096 entities across 128 synthetic straight lanes. It checks route requests, gap limits, acceleration and the behavior when no movement provider runs on the next step. It does not measure rendering cost or city throughput.
+- All 90 directed building pairs must be connected on foot. The test tracks bookings, arrivals, direct walks and car transfers, exclusive bay use and all three need effects. It requires a complete work and meal sequence. A separate 4,096-resident test runs the planner without roads or vehicles.
+- The final 90 simulated seconds raise the population to 2,048 in the loaded city. The test checks that new residents complete trips despite queues, while monitoring car and pedestrian spacing. The street network and vehicle cap stay the same. Check the `RUSH` log for active cars, walkers and waiting residents.
+
+On Unity 6000.7.0f1 a batch run that enters Play Mode may report two open preview scenes during shutdown. An Editor shutdown probe identified both as Entities companion scenes (`CompanionScene` and `CompanionSceneLiveConversion`). The package registers their cleanup on assembly reload. Leave their lifetime to Entities. Investigate other leak reports independently.

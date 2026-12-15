@@ -1,36 +1,45 @@
-// using Unity.Entities;
-// using UnityEngine;
+using Unity.Burst;
+using Unity.Collections;
+using Unity.Entities;
+using Unity.Mathematics;
+using Unity.Rendering;
 
-// public partial class TrafficLightUpdater : SystemBase
-// {
-//     EntityQuery queryChangedLight;
+/// <summary>Each signal owns only the stop lines on its own tile.</summary>
+[BurstCompile]
+[UpdateInGroup(typeof(SimulationSystemGroup))]
+[UpdateAfter(typeof(FixedStepSimulationSystemGroup))]
+public partial struct TrafficLightUpdaterSystem : ISystem
+{
+    [BurstCompile]
+    public void OnCreate(ref SystemState state) => state.RequireForUpdate<SignalStopLine>();
 
-//     protected override void OnCreate()
-//     {
-//         // build a reusable query for all intersections whose lights changed
-//         queryChangedLight = GetEntityQuery(
-//             ComponentType.ReadOnly<IntersectionWayPoint>(),
-//             ComponentType.ReadOnly<LinkedEntityGroup>(),
-//             ComponentType.ReadOnly<LightsChanged>()
-//         );
-//     }
+    [BurstCompile]
+    public void OnUpdate(ref SystemState state)
+    {
+        state.Dependency = new PaintLines
+        {
+            Colors = SystemAPI.GetComponentLookup<URPMaterialPropertyBaseColor>()
+        }.ScheduleParallel(state.Dependency);
+    }
 
-//     // protected override void OnUpdate()
-//     // {
-//     //     // iterate all matching entities and their linked‑entity buffers on the main thread
-//     //     Entities
-//     //         .WithName("TrafficLightUpdater")
-//     //         .WithStoreEntityQueryInField(ref queryChangedLight)
-//     //         .ForEach((in IntersectionWayPoint intersection, in DynamicBuffer<LinkedEntityGroup> linkedGroup) =>
-//     //         {
-//     //             // linkedGroup[0] is always the root entity
-//     //             for (int i = 1; i < linkedGroup.Length; i++)
-//     //             {
-//     //                 var childEntity = linkedGroup[i].Value;
-//     //                 var renderer = SystemAPI.GetComponentObject<MeshRenderer>(childEntity);
-//     //                 // modify your renderer here...
-//     //             }
-//     //         })
-//     //         .Run(); // .Run() executes immediately on the main thread, no burst, no allocations
-//     // }
-// }
+    [BurstCompile]
+    partial struct PaintLines : IJobEntity
+    {
+        // BakeSignal enforces one writer per renderer, including duplicate authoring references.
+        [NativeDisableParallelForRestriction] public ComponentLookup<URPMaterialPropertyBaseColor> Colors;
+
+        void Execute(in JunctionSignal signal, in DynamicBuffer<SignalStopLine> lines)
+        {
+            foreach (var line in lines)
+            {
+                var aspect = line.NorthSouth ? signal.NorthSouth : signal.EastWest;
+                float4 color = ColorFor(aspect);
+                if (Colors.TryGetComponent(line.Renderer, out var current) && math.any(current.Value != color))
+                    Colors[line.Renderer] = new URPMaterialPropertyBaseColor { Value = color };
+            }
+        }
+    }
+
+    static float4 ColorFor(LightState light) => light == LightState.Green ? new float4(0.01f, 1f, 0.28f, 1f)
+        : light == LightState.Yellow ? new float4(1f, 0.6f, 0.01f, 1f) : new float4(1f, 0.025f, 0.035f, 1f);
+}

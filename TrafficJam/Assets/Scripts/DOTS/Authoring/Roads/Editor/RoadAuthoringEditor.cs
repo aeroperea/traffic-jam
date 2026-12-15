@@ -105,7 +105,7 @@ public class RoadAuthoringEditor : Editor
         EditorGUILayout.LabelField("road", EditorStyles.boldLabel);
 
         if (roadTypeProp != null) EditorGUILayout.PropertyField(roadTypeProp, new GUIContent("road type"));
-        if (speedLimitProp != null) EditorGUILayout.PropertyField(speedLimitProp, new GUIContent("speed limit"));
+        if (speedLimitProp != null) EditorGUILayout.PropertyField(speedLimitProp, new GUIContent("speed limit (km/h)"));
         if (appendSpacingProp != null) EditorGUILayout.PropertyField(appendSpacingProp, new GUIContent("append spacing"));
     }
 
@@ -189,6 +189,7 @@ public class RoadAuthoringEditor : Editor
         EditorGUILayout.Space(6);
 
         EditorGUILayout.LabelField("path settings", EditorStyles.boldLabel);
+        EditorGUILayout.HelpBox("From and to are local edge sides. North is +Z and east is +X. A path driving forward goes from south to north.", MessageType.None);
         EditorGUILayout.PropertyField(nameProp, new GUIContent("name"));
         EditorGUILayout.PropertyField(fromProp, new GUIContent("from"));
         EditorGUILayout.PropertyField(toProp, new GUIContent("to"));
@@ -718,7 +719,7 @@ public class RoadAuthoringEditor : Editor
 
         SerializedProperty p = movePathsProp.GetArrayElementAtIndex(newIndex);
         p.FindPropertyRelative("pathName").stringValue = $"path {newIndex}";
-        p.FindPropertyRelative("directionFrom").enumValueIndex = 0;
+        p.FindPropertyRelative("directionFrom").enumValueIndex = (int)RoadDirection.South;
         p.FindPropertyRelative("directionTo").enumValueIndex = 0;
 
         SerializedProperty useColor = p.FindPropertyRelative("useCustomColor");
@@ -948,6 +949,10 @@ public class RoadAuthoringEditor : Editor
     private void Reverse(SerializedProperty nodesProp)
     {
         Undo.RecordObject(target, "reverse move nodes");
+        var path = movePathsProp.GetArrayElementAtIndex(selectedPathIndex);
+        var from = path.FindPropertyRelative("directionFrom");
+        var to = path.FindPropertyRelative("directionTo");
+        (from.enumValueIndex, to.enumValueIndex) = (to.enumValueIndex, from.enumValueIndex);
 
         int n = nodesProp.arraySize;
         for (int i = 0; i < n / 2; i++)
@@ -1045,8 +1050,8 @@ public class RoadAuthoringEditor : Editor
         string baseName = string.IsNullOrEmpty(srcName.stringValue) ? $"path {selectedPathIndex}" : srcName.stringValue;
         dstName.stringValue = $"{baseName} mirror {AxisLabel(axis)}";
 
-        dstFrom.enumValueIndex = srcFrom.enumValueIndex;
-        dstTo.enumValueIndex = srcTo.enumValueIndex;
+        dstFrom.enumValueIndex = MirrorSide(srcFrom.enumValueIndex, axis);
+        dstTo.enumValueIndex = MirrorSide(srcTo.enumValueIndex, axis);
 
         dstUseColor.boolValue = srcUseColor.boolValue;
         dstColor.colorValue = srcColor.colorValue;
@@ -1094,6 +1099,14 @@ public class RoadAuthoringEditor : Editor
         BuildNodeListForSelectedPath();
 
         MarkDirty();
+    }
+
+    private static int MirrorSide(int side, MirrorAxis axis)
+    {
+        bool eastWest = side == (int)RoadDirection.East || side == (int)RoadDirection.West;
+        if ((axis == MirrorAxis.LocalX && eastWest) || (axis == MirrorAxis.LocalZ && !eastWest))
+            return (side + 2) % 4;
+        return side;
     }
 
     private static string AxisLabel(MirrorAxis axis)

@@ -1,0 +1,51 @@
+using Unity.Entities;
+using Unity.Mathematics;
+
+/// <summary>One owner per network. The entity scene owns the blob's lifetime.</summary>
+public struct RoadNetwork : IComponentData
+{
+    public BlobAssetReference<RoadGraph> Graph;
+}
+
+/// <summary>All indices are local to this bake. Read the graph by ref.</summary>
+public struct RoadGraph
+{
+    public BlobArray<RoadTile> Roads;
+    public BlobArray<RoadLane> Lanes;
+    public BlobArray<RoadSample> Samples;
+    public BlobArray<int> Successors;
+    public BlobArray<int> Entrances;
+    public BlobArray<int> Exits;
+    public BlobArray<LaneChangeLink> LaneChanges;
+    // Optional authored circuit. Its last lane connects back to its first.
+    public BlobArray<int> ClockwiseLoop;
+    public int LoopEntrance, LoopExit;
+}
+
+public struct RoadTile
+{
+    public float3 Center;
+    public int FirstLane;
+    public ushort LaneCount;
+    public ushort SpeedLimitKph;
+    public RoadAuthoring.RoadType Type;
+}
+
+/// <summary>A directed lane or one legal movement across a junction.</summary>
+public struct RoadLane
+{
+    public int RoadIndex;
+    public int FirstSample;
+    public int FirstSuccessor;
+    public float Length;
+    public ushort SampleCount;
+    public ushort SuccessorCount;
+    // World entry/exit sides, encoded with DirectionByteCodec. Multiple lanes can share a key.
+    public byte DirectionKey;
+}
+
+public struct RoadSample
+{
+    public float3 Position;
+    public float Distance; // Cumulative metres from the start of this lane.
+}

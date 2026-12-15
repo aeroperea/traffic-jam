@@ -1,30 +1,46 @@
 using Unity.Entities;
-using Unity.Mathematics;
 using UnityEngine;
 
-class CarAuthoring : MonoBehaviour
+// The spawner reads the referenced prefab's mesh before its own baker runs.
+[assembly: RegisterUnityEngineComponentType(typeof(MeshFilter))]
+
+public sealed class CarAuthoring : MonoBehaviour
 {
-    // create authoring fields here
+    // The pivot can be offset from the mesh centre. Enclose both bumpers.
+    public static float LengthOf(Mesh mesh)
+    {
+        if (!mesh) return 0;
+        var bounds = mesh.bounds;
+        return 2f * (Mathf.Abs(bounds.center.z) + bounds.extents.z);
+    }
 
+    public static float WidthOf(Mesh mesh)
+    {
+        if (!mesh) return 0;
+        var bounds = mesh.bounds;
+        return 2f * (Mathf.Abs(bounds.center.x) + bounds.extents.x);
+    }
 
-    class Baker : Baker<CarAuthoring>
+    sealed class CarBaker : Baker<CarAuthoring>
     {
         public override void Bake(CarAuthoring authoring)
         {
-            Entity entity = GetEntity(TransformUsageFlags.Dynamic);
-            AddComponent(entity, new Car 
+            var entity = GetEntity(TransformUsageFlags.Dynamic);
+            var filter = GetComponent<MeshFilter>();
+            var mesh = filter ? DependsOn(filter.sharedMesh) : null;
+            AddComponent<Car>(entity);
+            AddComponent(entity, new VehicleSize
             {
-                // set component values here
+                Length = LengthOf(mesh),
+                Width = WidthOf(mesh)
             });
+            AddComponent<VehicleState>(entity);
+            AddComponent<VehicleLaneChange>(entity);
+            AddComponent<VehicleTrip>(entity);
+            AddComponent<VehicleMotionLimit>(entity);
+            AddComponent<VehicleMotion>(entity);
+            AddComponent<NeedsVehicleRoute>(entity);
+            AddBuffer<RouteLane>(entity);
         }
     }
-}
-
-public struct Car : IComponentData
-{
-    public Destination destination;
-    public IntersectionWayPoint nextWaypoint;
-    public MoveNode nextMovePoint;
-    public half speed;
-    public half turnSpeed;
 }

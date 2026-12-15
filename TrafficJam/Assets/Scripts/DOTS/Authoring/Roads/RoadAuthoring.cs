@@ -16,6 +16,7 @@ public class RoadAuthoring : MonoBehaviour
         public string pathName;
 
         public Transform[] moveNodeTransforms;
+        // Local boundary sides. Travelling along local +Z means South -> North.
         public RoadDirection directionTo;
         public RoadDirection directionFrom;
 
@@ -27,6 +28,7 @@ public class RoadAuthoring : MonoBehaviour
     public int speedLimit = 60;
 
     [SerializeField] private MovePathAuthoring[] movePaths;
+    public MovePathAuthoring[] Paths => movePaths;
 
     [SerializeField] public float appendSpacing = 5f;
 
@@ -112,6 +114,11 @@ public class RoadAuthoring : MonoBehaviour
     {
         public override void Bake(RoadAuthoring authoring)
         {
+            // The network baker owns all of its children's geometry. Keep the
+            // original per-road buffers available for standalone authoring.
+            if (GetComponentInParent<RoadNetworkAuthoring>() != null)
+                return;
+
             Entity entity = GetEntity(TransformUsageFlags.Dynamic);
 
             AddComponent(entity, new RoadMovementMeta
@@ -159,6 +166,7 @@ public class RoadAuthoring : MonoBehaviour
                     if (t == null)
                         continue;
 
+                    GetComponent<Transform>(t);
                     ushort globalIndex = (ushort)(startIndex + localIndex);
 
                     nodes.Add(new MoveNode

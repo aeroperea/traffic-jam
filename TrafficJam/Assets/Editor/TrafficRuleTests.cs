@@ -1,0 +1,241 @@
+#if UNITY_INCLUDE_TESTS
+using NUnit.Framework;
+using Unity.Collections;
+using Unity.Entities;
+
+public class TrafficRuleTests
+{
+    static TrafficSettings Settings => new TrafficSettings
+    {
+        GreenSeconds = 1, YellowSeconds = 1, ClearanceSeconds = 1,
+        CruiseSpeed = 10, Braking = 6, MinGap = 2.5f, VehicleLength = 15
+    };
+
+    [Test]
+    public void SignalHoldsEntryAndDelaysOpposingGreenUntilRearClears()
+    {
+        var signal = new JunctionSignal();
+        signal.Advance(1, Settings, entering: true, occupied: true);
+        Assert.IsTrue(signal.Allows(RoadDirection.North));
+        Assert.IsFalse(signal.Allows(RoadDirection.East));
+        signal.Advance(1, Settings, false, true);
+        Assert.AreEqual(SignalPhase.NorthSouthYellow, signal.Phase);
+        Assert.IsFalse(signal.Allows(RoadDirection.South));
+        signal.Advance(1, Settings, false, true);
+        signal.Advance(1, Settings, false, true);
+        Assert.AreEqual(SignalPhase.AllRedToEastWest, signal.Phase);
+        signal.Advance(1, Settings, false, false);
+        Assert.IsTrue(signal.Allows(RoadDirection.West));
+        Assert.IsFalse(signal.Allows(RoadDirection.South));
+    }
+
+    [Test]
+    public void StartOffsetShortensOnlyTheFirstGreen()
+    {
+        var signal = new JunctionSignal { StartOffsetSeconds = 0.75f };
+        signal.Advance(0.25f, Settings, false, false);
+        Assert.AreEqual(SignalPhase.NorthSouthYellow, signal.Phase);
+        signal.Advance(1, Settings, false, false);
+        signal.Advance(1, Settings, false, false);
+        signal.Advance(0.25f, Settings, false, false);
+        Assert.AreEqual(SignalPhase.EastWestGreen, signal.Phase);
+        Assert.AreEqual(0.75f, signal.Remaining);
+        Assert.IsFalse(signal.HasGrant(0));
+    }
+
+    static BlobAssetReference<RoadGraph> BuildGraph()
+    {
+        using var builder = new BlobBuilder(Allocator.Temp);
+        ref var graph = ref builder.ConstructRoot<RoadGraph>();
+        var junction = new RoadTile { SpeedLimitKph = 36, Type = RoadAuthoring.RoadType.Intersection };
+        builder.Construct(ref graph.Roads, new RoadTile { SpeedLimitKph = 36 }, junction, junction);
+        var lanes = builder.Allocate(ref graph.Lanes, 19);
+        for (int i = 0; i < lanes.Length; i++)
+            lanes[i] = new RoadLane { Length = 20 };
+        lanes[1] = Connector(1, RoadDirection.North, RoadDirection.South);
+        lanes[5] = Connector(1, RoadDirection.East, RoadDirection.West);
+        lanes[7] = Connector(1, RoadDirection.North, RoadDirection.West);
+        lanes[9] = Connector(1, RoadDirection.South, RoadDirection.North);
+        lanes[11] = Connector(1, RoadDirection.South, RoadDirection.East);
+        lanes[13] = Connector(1, RoadDirection.South, RoadDirection.West);
+        lanes[14] = Connector(1, RoadDirection.North, RoadDirection.East);
+        lanes[16] = Connector(2, RoadDirection.North, RoadDirection.South);
+        lanes[18] = Connector(2, RoadDirection.North, RoadDirection.West);
+        return builder.CreateBlobAssetReference<RoadGraph>(Allocator.Persistent);
+    }
+
+    static RoadLane Connector(int road, RoadDirection from, RoadDirection to) => new RoadLane
+    {
+        Length = 20, RoadIndex = road, DirectionKey = DirectionByteCodec.Pack(to, from)
+    };
+
+    static Entity AddNetwork(EntityManager em, BlobAssetReference<RoadGraph> blob)
+    {
+        var network = em.CreateEntity(typeof(RoadNetwork), typeof(TrafficSettings));
+        em.SetComponentData(network, new RoadNetwork { Graph = blob });
+        em.SetComponentData(network, Settings);
+        return AddSignal(em, 1);
+    }
+
+    static Entity AddSignal(EntityManager em, int road)
+    {
+        var entity = em.CreateEntity(typeof(JunctionSignal));
+        em.SetComponentData(entity, new JunctionSignal { RoadIndex = road });
+        return entity;
+    }
+
+    [TestCase(1, 2, 9, 10, true)]   // Both straight
+    [TestCase(1, 2, 11, 12, true)]  // Straight and right
+    [TestCase(7, 6, 9, 10, true)]   // Right and straight
+    [TestCase(7, 6, 11, 12, true)]  // Both right
+    [TestCase(1, 2, 13, 6, false)]  // Opposing left turn
+    [TestCase(14, 12, 9, 10, false)]
+    [TestCase(1, 2, 9, 2, false)]   // Shared outbound lane
+    public void OpposingGrantsAreLocalAndRequireCompatibleMovements(
+        int northTurn, int northExit, int southTurn, int southExit, bool compatible)
+    {
+        using var blob = BuildGraph();
+        using var world = new World("Concurrent junctions");
+        var system = world.CreateSystem<VehicleTrafficSystem>();
+        var em = world.EntityManager;
+        var first = AddNetwork(em, blob);
+        var second = AddSignal(em, 2);
+        var north = AddVehicle(em, 1, 4, 18, 0, northTurn, northExit);
+        var south = AddVehicle(em, 2, 4, 18, 8, southTurn, southExit);
+        var remote = AddVehicle(em, 3, 4, 18, 15, 16, 17);
+        system.Update(world.Unmanaged);
+        var signal = em.GetComponentData<JunctionSignal>(first);
+        Assert.IsTrue(signal.HasGrant(1));
+        Assert.AreEqual(compatible, signal.HasGrant(2));
+        Assert.IsFalse(signal.HasGrant(3));
+        Assert.IsTrue(em.GetComponentData<JunctionSignal>(second).HasGrant(3));
+        Assert.Greater(em.GetComponentData<VehicleMotionLimit>(north).MaxAdvance, 0);
+        Assert.AreEqual(compatible, em.GetComponentData<VehicleMotionLimit>(south).MaxAdvance > 0);
+        Assert.Greater(em.GetComponentData<VehicleMotionLimit>(remote).MaxAdvance, 0);
+    }
+
+    [Test]
+    public void ConcurrentTrucksRetainSeparateGapsAndHoldOnlyTheirOwnSignal()
+    {
+        using var blob = BuildGraph();
+        using var world = new World("Concurrent trucks");
+        var system = world.CreateSystem<VehicleTrafficSystem>();
+        var em = world.EntityManager;
+        var first = AddNetwork(em, blob);
+        var second = AddSignal(em, 2);
+        em.SetComponentData(first, new JunctionSignal { RoadIndex = 1, StartOffsetSeconds = 1 });
+        em.SetComponentData(second, new JunctionSignal { RoadIndex = 2, StartOffsetSeconds = 1 });
+        var north = AddVehicle(em, 1, 15, 13, 0, 1, 2);
+        var south = AddVehicle(em, 2, 15, 0, 8, 9, 10);
+        em.SetComponentData(south, new VehicleState { LaneId = 9, RouteIndex = 1, Distance = 1 });
+        var northFollower = AddVehicle(em, 3, 4, 0, 0, 7, 6);
+        var southFollower = AddVehicle(em, 4, 4, 5, 8, 11, 12);
+        system.Update(world.Unmanaged);
+        var signal = em.GetComponentData<JunctionSignal>(first);
+        Assert.IsTrue(signal.HasGrant(1) && signal.HasGrant(2));
+        Assert.AreEqual(SignalPhase.NorthSouthGreen, signal.Phase);
+        Assert.AreEqual(SignalPhase.NorthSouthYellow, em.GetComponentData<JunctionSignal>(second).Phase);
+        Assert.AreEqual(1, em.GetComponentData<VehicleMotionLimit>(northFollower).MaxAdvance);
+        Assert.AreEqual(4, em.GetComponentData<VehicleMotionLimit>(southFollower).MaxAdvance);
+
+        em.SetComponentData(north, new VehicleState { LaneId = 1, RouteIndex = 1, Distance = 2 });
+        system.Update(world.Unmanaged);
+        Assert.AreEqual(SignalPhase.NorthSouthYellow, em.GetComponentData<JunctionSignal>(first).Phase);
+        Assert.AreEqual(10, em.GetComponentData<VehicleMotionLimit>(northFollower).MaxAdvance);
+        Assert.AreEqual(4, em.GetComponentData<VehicleMotionLimit>(southFollower).MaxAdvance);
+    }
+
+    [Test]
+    public void GrantAppliesOnlyToTheCurrentVisitOnARepeatedRoute()
+    {
+        using var blob = BuildGraph();
+        using var world = new World("Repeated junction");
+        var system = world.CreateSystem<VehicleTrafficSystem>();
+        var em = world.EntityManager;
+        var junction = AddNetwork(em, blob);
+        var car = AddVehicle(em, 1, 4, 18, 0, 1, 2, 0, 1, 2, 3);
+        // Place the second visit inside the braking lookahead.
+        em.SetComponentData(car, new VehicleState { LaneId = 0, Distance = 18, Speed = 30 });
+        system.Update(world.Unmanaged);
+        Assert.IsTrue(em.GetComponentData<JunctionSignal>(junction).HasGrant(1));
+        Assert.AreEqual(60, em.GetComponentData<VehicleMotionLimit>(car).MaxAdvance);
+    }
+
+    [Test]
+    public void ATruckTurningAtTheNextJunctionCanBlockAnOtherwiseFreeExit()
+    {
+        using var blob = BuildGraph();
+        using var world = new World("Downstream clearance");
+        var system = world.CreateSystem<VehicleTrafficSystem>();
+        var em = world.EntityManager;
+        var upstream = AddNetwork(em, blob);
+        var downstream = AddSignal(em, 2);
+        var truck = AddVehicle(em, 1, 15, 12.5f, 0, 1, 2, 16, 17);
+        var leader = AddVehicle(em, 2, 15, 0, 2, 18, 15);
+        em.SetComponentData(leader, new VehicleState { LaneId = 18, RouteIndex = 1, Distance = 1 });
+        system.Update(world.Unmanaged);
+        Assert.IsFalse(em.GetComponentData<JunctionSignal>(upstream).HasGrant(1));
+        Assert.IsTrue(em.GetComponentData<JunctionSignal>(downstream).HasGrant(2));
+        Assert.AreEqual(0, em.GetComponentData<VehicleMotionLimit>(truck).MaxAdvance);
+        em.SetComponentData(leader, new VehicleState { LaneId = 18, RouteIndex = 1, Distance = 10 });
+        system.Update(world.Unmanaged);
+        Assert.IsTrue(em.GetComponentData<JunctionSignal>(upstream).HasGrant(1));
+    }
+
+    [Test]
+    public void TruckNeedsRoomBeyondJunctionAndBlocksConflictingEntryUntilClear()
+    {
+        using var blob = BuildGraph();
+        using var world = new World("Junction test");
+        var system = world.CreateSystem<VehicleTrafficSystem>();
+        var em = world.EntityManager;
+        var junction = AddNetwork(em, blob);
+
+        var truck = AddVehicle(em, 1, 15, 12.5f, 0, 1, 2, 3);
+        var car = AddVehicle(em, 2, 4, 10, 4, 5, 6);
+        // The leader's centre has reached the second exit tile, but its rear still blocks the first.
+        var leader = AddVehicle(em, 3, 15, 1, 3);
+        system.Update(world.Unmanaged);
+        Assert.AreEqual(0, em.GetComponentData<VehicleMotionLimit>(truck).MaxAdvance);
+        Assert.AreEqual(8, em.GetComponentData<VehicleMotionLimit>(car).MaxAdvance);
+        Assert.AreEqual(0, em.GetComponentData<JunctionSignal>(junction).OccupantTripId);
+
+        em.SetComponentData(leader, new VehicleState { LaneId = 3, Distance = 15 });
+        system.Update(world.Unmanaged);
+        Assert.AreEqual(1, em.GetComponentData<JunctionSignal>(junction).OccupantTripId);
+        Assert.Greater(em.GetComponentData<VehicleMotionLimit>(truck).MaxAdvance, 0);
+
+        // The follower intends to turn, but the departing truck still straddles their shared approach.
+        var follower = AddVehicle(em, 4, 4, 5, 0, 7, 6);
+        em.SetComponentData(truck, new VehicleState { LaneId = 1, RouteIndex = 1, Distance = 1 });
+        system.Update(world.Unmanaged);
+        Assert.AreEqual(4, em.GetComponentData<VehicleMotionLimit>(follower).MaxAdvance);
+
+        em.SetComponentData(junction, new JunctionSignal { RoadIndex = 1, Phase = SignalPhase.EastWestGreen });
+        em.SetComponentData(truck, new VehicleState { LaneId = 2, RouteIndex = 2, Distance = 7.4f });
+        system.Update(world.Unmanaged);
+        Assert.AreEqual(1, em.GetComponentData<JunctionSignal>(junction).OccupantTripId);
+        Assert.AreEqual(8, em.GetComponentData<VehicleMotionLimit>(car).MaxAdvance);
+
+        em.SetComponentData(truck, new VehicleState { LaneId = 2, RouteIndex = 2, Distance = 17 });
+        system.Update(world.Unmanaged);
+        Assert.AreEqual(2, em.GetComponentData<JunctionSignal>(junction).OccupantTripId);
+        // 18 metres centre-to-centre across the seam minus two half-lengths and a 2.5 metre gap.
+        var limit = em.GetComponentData<VehicleMotionLimit>(truck);
+        Assert.AreEqual(0.5f, limit.MaxAdvance);
+        Assert.AreEqual(2.44949f, limit.TargetSpeed, 0.00001f);
+    }
+
+    static Entity AddVehicle(EntityManager em, uint id, float length, float distance, params int[] lanes)
+    {
+        var car = em.CreateEntity(typeof(VehicleTrip), typeof(VehicleState), typeof(VehicleSize),
+            typeof(RouteLane), typeof(VehicleMotionLimit));
+        em.SetComponentData(car, new VehicleTrip { Id = id, Status = TripStatus.Driving });
+        em.SetComponentData(car, new VehicleSize { Length = length });
+        em.SetComponentData(car, new VehicleState { LaneId = lanes[0], Distance = distance });
+        var route = em.GetBuffer<RouteLane>(car);
+        foreach (int lane in lanes) route.Add(new RouteLane { LaneId = lane });
+        return car;
+    }
+}
+#endif

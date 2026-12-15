@@ -1,0 +1,54 @@
+#if UNITY_INCLUDE_TESTS
+using NUnit.Framework;
+using Unity.Collections;
+using Unity.Entities;
+
+public class TrafficOccupancyTests
+{
+    [Test]
+    public void LongLaneKeepsExactBumperLimitsAcrossBinsAndLaneSeamsWithoutSignals()
+    {
+        using var builder = new BlobBuilder(Allocator.Temp);
+        ref var graph = ref builder.ConstructRoot<RoadGraph>();
+        builder.Construct(ref graph.Roads, new RoadTile { SpeedLimitKph = 36 });
+        builder.Construct(ref graph.Lanes, new RoadLane { Length = 320, SuccessorCount = 1 },
+            new RoadLane { Length = 20 }, new RoadLane { Length = 320 });
+        builder.Construct(ref graph.Successors, 1);
+        using var blob = builder.CreateBlobAssetReference<RoadGraph>(Allocator.Persistent);
+        using var world = new World("Lane occupancy");
+        var em = world.EntityManager;
+        var traffic = world.CreateSystem<VehicleTrafficSystem>();
+        var config = em.CreateEntity(typeof(RoadNetwork), typeof(TrafficSettings));
+        em.SetComponentData(config, new RoadNetwork { Graph = blob });
+        em.SetComponentData(config, new TrafficSettings
+        {
+            CruiseSpeed = 10f, Braking = 6f, MinGap = 2.5f, VehicleLength = 12f
+        });
+
+        Entity Car(uint id, float length, float distance, params int[] path)
+        {
+            var entity = em.CreateEntity(typeof(VehicleState), typeof(VehicleTrip), typeof(VehicleSize),
+                typeof(RouteLane), typeof(VehicleMotionLimit));
+            em.SetComponentData(entity, new VehicleTrip { Id = id, Status = TripStatus.Driving });
+            em.SetComponentData(entity, new VehicleSize { Length = length });
+            em.SetComponentData(entity, new VehicleState { LaneId = path[0], Distance = distance });
+            var route = em.GetBuffer<RouteLane>(entity);
+            foreach (int i in path) route.Add(new RouteLane { LaneId = i });
+            return entity;
+        }
+
+        // Both followers have 14 m between centres. One crosses a spatial bin
+        // and the other sees the rear of a truck on the next lane.
+        var near = Car(1, 4, 30, 0, 1);
+        var truck = Car(2, 12, 44, 0, 1);
+        var seam = Car(3, 4, 314, 0, 1);
+        var last = Car(4, 12, 8, 1);
+        Car(5, 4, 32, 2); // An unrelated lane cannot constrain either follower.
+        traffic.Update(world.Unmanaged);
+        Assert.AreEqual(3.5f, em.GetComponentData<VehicleMotionLimit>(near).MaxAdvance);
+        Assert.AreEqual(3.5f, em.GetComponentData<VehicleMotionLimit>(seam).MaxAdvance);
+        Assert.AreEqual(259.5f, em.GetComponentData<VehicleMotionLimit>(truck).MaxAdvance);
+        Assert.IsTrue(float.IsPositiveInfinity(em.GetComponentData<VehicleMotionLimit>(last).MaxAdvance));
+    }
+}
+#endif

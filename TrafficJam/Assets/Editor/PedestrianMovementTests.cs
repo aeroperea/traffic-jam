@@ -1,0 +1,221 @@
+#if UNITY_INCLUDE_TESTS
+using NUnit.Framework;
+using Unity.Collections;
+using Unity.Core;
+using Unity.Entities;
+using Unity.Mathematics;
+using Unity.Transforms;
+
+public class PedestrianMovementTests
+{
+    World world;
+    EntityManager em;
+    SystemHandle requests, movement;
+    BlobAssetReference<PedestrianGraph> graph;
+
+    [Test]
+    public void WalkWaitsForClearanceAndClosesAdmissionBeforeResumingTraffic()
+    {
+        var settings = new TrafficSettings { GreenSeconds = 1, YellowSeconds = 1, ClearanceSeconds = 1, WalkSeconds = 2 };
+        var signal = new JunctionSignal { WalkRequested = true };
+        for (int i = 0; i < 5; ++i) signal.Advance(1f, settings, false, false);
+        Assert.AreEqual(SignalPhase.AllRedToNorthSouth, signal.Phase);
+
+        signal.Advance(1f, settings, false, true);
+        Assert.IsFalse(signal.WalkOpen, "A truck is still clearing.");
+        signal.Advance(0.1f, settings, false, false);
+        Assert.IsTrue(signal.WalkOpen);
+        Assert.AreEqual(LightState.Red, signal.NorthSouth);
+        Assert.AreEqual(LightState.Red, signal.EastWest);
+
+        signal.WalkOccupied = true;
+        signal.Advance(2f, settings, false, false);
+        Assert.IsFalse(signal.WalkOpen);
+        Assert.IsTrue(signal.PedestriansActive);
+        signal.Advance(10f, settings, false, false);
+        Assert.IsTrue(signal.PedestriansActive, "Clearance must wait for the slowest walker.");
+        signal.WalkOccupied = false;
+        signal.Advance(0.1f, settings, false, false);
+        Assert.AreEqual(SignalPhase.NorthSouthGreen, signal.Phase, "Late arrivals wait for the next cycle.");
+        Assert.IsFalse(signal.PedestriansActive);
+    }
+
+    [Test]
+    public void NoWalkDemandSkipsThePedestrianPhase()
+    {
+        var settings = new TrafficSettings { GreenSeconds = 1, YellowSeconds = 1, ClearanceSeconds = 1, WalkSeconds = 2 };
+        var signal = new JunctionSignal();
+        for (int i = 0; i < 6; ++i) signal.Advance(1f, settings, false, false);
+        Assert.AreEqual(SignalPhase.NorthSouthGreen, signal.Phase);
+        Assert.IsFalse(signal.PedestriansActive);
+    }
+
+    [SetUp]
+    public void SetUp()
+    {
+        using var builder = new BlobBuilder(Allocator.Temp);
+        ref var loop = ref builder.ConstructRoot<PedestrianGraph>();
+        // A 20 m circuit with two independently signalled crossings.
+        builder.Construct(ref loop.Segments,
+            Segment(0, 0, 0, 4, 1, -1), Segment(0, 4, 6, 4, 2, 23),
+            Segment(6, 4, 6, 0, 3, -1), Segment(6, 0, 0, 0, 0, 57));
+        graph = builder.CreateBlobAssetReference<PedestrianGraph>(Allocator.Persistent);
+
+        world = new World("Pedestrian jobs");
+        em = world.EntityManager;
+        var network = em.CreateEntity(typeof(PedestrianNetwork));
+        em.SetComponentData(network, new PedestrianNetwork { Graph = graph });
+        requests = world.CreateSystem<PedestrianRequestSystem>();
+        movement = world.CreateSystem<PedestrianMovementSystem>();
+    }
+
+    [TearDown]
+    public void TearDown()
+    {
+        world.Dispose();
+        graph.Dispose();
+    }
+
+    static WalkSegment Segment(float x, float z, float endX, float endZ, int next, int road)
+    {
+        var start = new float3(x, 1, z);
+        var end = new float3(endX, 1, endZ);
+        return new WalkSegment
+        {
+            Start = start, End = end, Length = math.distance(start, end), Next = next, RoadIndex = road
+        };
+    }
+
+    Entity Walker(int node, float distance = 0f, bool crossing = false)
+    {
+        var entity = em.CreateEntity(typeof(PedestrianState), typeof(LocalTransform));
+        em.SetComponentData(entity, LocalTransform.FromScale(0.75f));
+        em.SetComponentData(entity, new PedestrianState
+        {
+            Node = node, Distance = distance, Speed = 2f, Crossing = crossing
+        });
+        return entity;
+    }
+
+    Entity Signal(int road, float remaining)
+    {
+        var entity = em.CreateEntity(typeof(JunctionSignal));
+        em.SetComponentData(entity, new JunctionSignal
+        {
+            RoadIndex = road, Phase = SignalPhase.Walk, Remaining = remaining
+        });
+        return entity;
+    }
+
+    void Move(float seconds)
+    {
+        world.SetTime(new TimeData(world.Time.ElapsedTime + seconds, seconds));
+        movement.Update(world.Unmanaged);
+    }
+
+    void AssertWalker(Entity entity, int node, float distance, bool crossing)
+    {
+        var state = em.GetComponentData<PedestrianState>(entity);
+        Assert.AreEqual(node, state.Node);
+        Assert.AreEqual(distance, state.Distance, 0.0001f);
+        Assert.AreEqual(crossing, state.Crossing);
+    }
+
+    [Test]
+    public void StopsAtCurbUntilItsOwnSignalOpens()
+    {
+        var walker = Walker(0, 3f);
+        Move(1f); // No signal exists.
+        AssertWalker(walker, 1, 0f, false);
+        Assert.AreEqual(new float3(0, 1, 4), em.GetComponentData<LocalTransform>(walker).Position);
+        Signal(57, 2f);
+        Move(1f);
+        AssertWalker(walker, 1, 0f, false);
+
+        Signal(23, 2f);
+        Move(0.5f);
+        AssertWalker(walker, 1, 1f, true);
+        var pose = em.GetComponentData<LocalTransform>(walker);
+        Assert.AreEqual(new float3(1, 1, 4), pose.Position);
+        Assert.AreEqual(0.75f, pose.Scale);
+        Assert.AreEqual(1f, math.forward(pose.Rotation).x, 0.0001f);
+    }
+
+    [Test]
+    public void ClearanceAllowsCompletionButNoLateEntry()
+    {
+        var light = Signal(23, 1f);
+        var committed = Walker(0, 3f);
+        var late = Walker(0, 2f);
+        Move(1f);
+        AssertWalker(committed, 1, 1f, true);
+        AssertWalker(late, 1, 0f, false);
+
+        var signal = em.GetComponentData<JunctionSignal>(light);
+        signal.Remaining = 0f;
+        em.SetComponentData(light, signal);
+        Move(1f);
+        AssertWalker(committed, 1, 3f, true);
+        AssertWalker(late, 1, 0f, false);
+        Move(1.5f);
+        AssertWalker(committed, 2, 0f, false);
+        AssertWalker(late, 1, 0f, false);
+    }
+
+    [Test]
+    public void CarriesExcessOverSeamsButChecksEveryCrossing()
+    {
+        Signal(23, 1f);
+        var walker = Walker(0, 3f);
+        Move(8f);
+        AssertWalker(walker, 3, 0f, false);
+        Signal(57, 1f);
+        Move(33.5f); // Three full circuits plus seven metres.
+        AssertWalker(walker, 0, 1f, false);
+        Assert.AreEqual(new float3(0, 1, 1), em.GetComponentData<LocalTransform>(walker).Position);
+    }
+
+    [Test]
+    public void EachSnapshotCombinesRequestsAndOccupancyThenClearsEmptyJunctions()
+    {
+        var first = Signal(23, 0f);
+        var second = Signal(57, 0f);
+        var waiting = Walker(1);
+        var crossing = Walker(1, 2f, true);
+        var other = Walker(3);
+        requests.Update(world.Unmanaged);
+        AssertSnapshot(first, true, true);
+        AssertSnapshot(second, true, false);
+
+        em.DestroyEntity(waiting);
+        em.DestroyEntity(other);
+        requests.Update(world.Unmanaged);
+        AssertSnapshot(first, false, true);
+        AssertSnapshot(second, false, false);
+
+        em.DestroyEntity(crossing);
+        requests.Update(world.Unmanaged);
+        AssertSnapshot(first, false, false);
+    }
+
+    [Test]
+    public void InvalidNodesAndMissingTransformsCannotHoldASignal()
+    {
+        var signal = Signal(23, 1f);
+        var invalid = Walker(-1, 0f, true);
+        var hidden = Walker(1, 1f, true);
+        em.RemoveComponent<LocalTransform>(hidden);
+        requests.Update(world.Unmanaged);
+        Move(1f);
+        AssertSnapshot(signal, false, false);
+        AssertWalker(invalid, -1, 0f, false);
+    }
+
+    void AssertSnapshot(Entity entity, bool requested, bool occupied)
+    {
+        var signal = em.GetComponentData<JunctionSignal>(entity);
+        Assert.AreEqual(requested, signal.WalkRequested);
+        Assert.AreEqual(occupied, signal.WalkOccupied);
+    }
+}
+#endif
