@@ -23,6 +23,13 @@ public sealed class CrosswalkCheck : IDisposable
         public int Seen, Transitions;
         public double Since;
     }
+    struct Movement
+    {
+        public int Road, Approach, Connector, Exit;
+        public RoadDirection From, To;
+        public bool Staged, Inside;
+        public int Turn => ((int)To - (int)From + 4) % 4;
+    }
     readonly TrafficSettings settings;
     readonly SignalHistory[] history;
     double maxAllRed;
@@ -36,7 +43,11 @@ public sealed class CrosswalkCheck : IDisposable
     readonly HashSet<Entity> ambient = new();
     readonly HashSet<int> waitedAt = new(), finishedAt = new(), sharedAt = new();
     readonly byte[] previouslyOpen, previouslyBlocked, vehicleArms, parallelWalks;
+    readonly float2[,] crosswalkOffsets;
+    readonly Dictionary<uint, Movement> grants = new();
     readonly HashSet<(uint Trip, int RouteIndex)> redTurns = new();
+    readonly HashSet<(uint Trip, int RouteIndex)> stagedLeft = new(), stagedRight = new(), released = new();
+    int maxGrants, maxInside, platoonSamples, concurrentTurns, clearedEntries, walkingBehind;
     int samples, waitingSamples, crossings, movingTogether;
     long clearanceChecks, parkedCarChecks, parkedWalkerChecks;
 
@@ -56,6 +67,7 @@ public sealed class CrosswalkCheck : IDisposable
         previouslyBlocked = new byte[count];
         vehicleArms = new byte[count];
         parallelWalks = new byte[count];
+        crosswalkOffsets = new float2[count, 4];
         CheckPaths();
         walkers = em.CreateEntityQuery(ComponentType.ReadOnly<PedestrianState>());
         parked = em.CreateEntityQuery(ComponentType.ReadOnly<ParkedVehicle>());
@@ -105,6 +117,9 @@ public sealed class CrosswalkCheck : IDisposable
                     out var to, out _) && to == side) supported = true;
             Assert.IsTrue(supported);
             Assert.That(math.length(delta), graph.FiveLane ? Is.InRange(12f, 14f) : Is.InRange(8f, 9.5f));
+            // Test against the nearer of the two opposing walking tracks.
+            ref var offset = ref crosswalkOffsets[segment.RoadIndex, (int)side];
+            if (math.lengthsq(offset) == 0f || math.lengthsq(delta) < math.lengthsq(offset)) offset = delta;
             arms.Add((segment.RoadIndex, side));
         }
         Assert.AreEqual(53, arms.Count, "Expected a crosswalk across every street arm.");
@@ -128,7 +143,7 @@ public sealed class CrosswalkCheck : IDisposable
             bool allRed = previous.Phase == SignalPhase.AllRedToEastWest || previous.Phase == SignalPhase.AllRedToNorthSouth;
             if (allRed && seconds > settings.ClearanceSeconds + TimingTolerance)
                 Assert.Fail($"Road {road} held {previous.Phase} for {seconds:F3} s with occupied arms " +
-                    $"{signal.OccupiedArms} and vehicle grants {signal.OccupantTripId}/{signal.SecondTripId}.");
+                    $"{signal.OccupiedArms} and {signal.GrantCount} vehicle grants.");
             if (previous.Phase == signal.Phase) return;
             var next = previous.Phase == SignalPhase.AllRedToNorthSouth ? SignalPhase.NorthSouthGreen : previous.Phase + 1;
             if (signal.Phase != next)
@@ -158,6 +173,7 @@ public sealed class CrosswalkCheck : IDisposable
     {
         ++samples;
         double now = em.World.Time.ElapsedTime;
+        grants.Clear();
         foreach (var signal in byRoad.Values)
         {
             int road = signal.RoadIndex;
@@ -173,9 +189,15 @@ public sealed class CrosswalkCheck : IDisposable
                 signal.WalkRequested != (signal.RequestedArms != 0) ||
                 signal.PedestriansActive != ((signal.OccupiedArms | (signal.OpenArms & signal.RequestedArms)) != 0))
                 Assert.Fail($"Pedestrian flags disagree with crossing masks on road {road}.");
-            if (signal.RightOnRedTripId != 0 && (signal.RightOnRedTripId != signal.OccupantTripId ||
-                signal.SecondTripId != 0))
+            if (signal.RightOnRedTripId != 0 && (signal.GrantCount != 1 ||
+                signal.GrantAt(0) != signal.RightOnRedTripId || signal.IsWaitingTurn(signal.RightOnRedTripId)))
                 Assert.Fail($"Conflicting right-on-red grant on road {signal.RoadIndex}.");
+            for (int i = 0; i < signal.GrantCount; ++i)
+            {
+                uint id = signal.GrantAt(i);
+                if (id == 0 || !signal.HasGrant(id) || !grants.TryAdd(id, new Movement { Road = road, Connector = -1 }))
+                    Assert.Fail($"Invalid or duplicate grant for trip {id} on road {road}.");
+            }
         }
 
         using var parkedCars = parked.ToEntityArray(Allocator.Temp);
@@ -186,8 +208,9 @@ public sealed class CrosswalkCheck : IDisposable
             var car = cars[i];
             var pose = CheckFootprint(car);
             poses[i] = pose;
-            CheckVehicle(car, pose.HalfLength, byRoad);
+            CheckVehicle(car, pose, byRoad);
         }
+        foreach (var signal in byRoad.Values) CheckGrants(signal);
         for (int i = 0; i < parkedCars.Length; ++i)
         {
             var pose = CheckFootprint(parkedCars[i]);
@@ -315,7 +338,21 @@ public sealed class CrosswalkCheck : IDisposable
         previous[walker] = (state, position);
     }
 
-    void CheckVehicle(Entity entity, float halfLength, Dictionary<int, JunctionSignal> byRoad)
+    // Project the rotated body onto the arm. Its outermost corner must clear
+    // a walker on the nearer of the two tracks by at least one capsule radius.
+    void CheckArmClear(uint trip, int road, RoadDirection side, in Footprint pose)
+    {
+        float2 offset = crosswalkOffsets[road, (int)side];
+        float2 outward = math.normalize(offset);
+        float2 centre = roads.Value.Roads[road].Center.xz;
+        float extent = pose.HalfLength * math.abs(math.dot(pose.Forward, outward)) +
+            pose.HalfWidth * math.abs(math.dot(new float2(pose.Forward.y, -pose.Forward.x), outward));
+        float clearance = math.dot(centre + offset - pose.Center, outward) - extent;
+        if (!(clearance >= Radius - Tolerance))
+            Assert.Fail($"Trip {trip} leaves only {clearance:F4} m at the unreserved {side} crossing on road {road}.");
+    }
+
+    void CheckVehicle(Entity entity, in Footprint pose, Dictionary<int, JunctionSignal> byRoad)
     {
         var trip = em.GetComponentData<VehicleTrip>(entity);
         if (trip.Status != TripStatus.Driving) return;
@@ -324,31 +361,73 @@ public sealed class CrosswalkCheck : IDisposable
         ref var lanes = ref roads.Value.Lanes;
         var lane = lanes[car.LaneId];
         int index = car.RouteIndex;
+        bool granted = grants.TryGetValue(trip.Id, out var movement);
         // Check front and rear overhang as well as vehicles centred in the junction.
         if (!byRoad.ContainsKey(lane.RoadIndex))
         {
-            if (car.Distance + halfLength > lane.Length + Tolerance && index + 1 < route.Length) ++index;
-            else if (car.Distance < halfLength - Tolerance && index > 0) --index;
+            bool front = car.Distance + pose.HalfLength > lane.Length + Tolerance;
+            bool rear = car.Distance < pose.HalfLength - Tolerance;
+            // The grant is published before movement. It can precede a front
+            // bumper entry or survive one tick after the rear cleared the line.
+            int next = index + 1 < route.Length ? lanes[route[index + 1].LaneId].RoadIndex : -1;
+            int previous = index > 0 ? lanes[route[index - 1].LaneId].RoadIndex : -1;
+            if (front && byRoad.ContainsKey(next)) ++index;
+            else if (rear && byRoad.ContainsKey(previous)) --index;
+            else if (granted && next == movement.Road) ++index;
+            else if (granted && previous == movement.Road) --index;
             else return;
             lane = lanes[route[index].LaneId];
         }
         if (!byRoad.TryGetValue(lane.RoadIndex, out var signal)) return;
-        if (!signal.HasGrant(trip.Id))
+        if (!granted || movement.Road != lane.RoadIndex || !signal.HasGrant(trip.Id))
             Assert.Fail($"Trip {trip.Id} occupies road {lane.RoadIndex} without a safe grant.");
         if (!DirectionByteCodec.TryUnpack(lane.DirectionKey, out var to, out var from))
             Assert.Fail($"Invalid junction movement for trip {trip.Id}.");
-        byte arms = (byte)((1 << (int)from) | (1 << (int)to));
+        movement.Approach = route[index - 1].LaneId;
+        movement.Connector = route[index].LaneId;
+        movement.Exit = route[index + 1].LaneId;
+        movement.From = from;
+        movement.To = to;
+        movement.Staged = signal.IsWaitingTurn(trip.Id);
+        movement.Inside = index == car.RouteIndex;
+        grants[trip.Id] = movement;
+        bool entryCleared = signal.EntryCleared(trip.Id);
+        if (entryCleared)
+        {
+            CheckArmClear(trip.Id, lane.RoadIndex, from, pose);
+            ++clearedEntries;
+            if ((signal.OccupiedArms & (1 << (int)from)) != 0) ++walkingBehind;
+        }
+        float limit = movement.Turn == 1 ? 6.7f : 0.5f * lane.Length;
+        if (movement.Staged)
+        {
+            if (movement.Turn != 1 && movement.Turn != 3 || index < car.RouteIndex)
+                Assert.Fail($"Trip {trip.Id} has an invalid staging grant on road {lane.RoadIndex}.");
+            if (movement.Inside)
+            {
+                if (car.Distance > limit + Tolerance)
+                    Assert.Fail($"Trip {trip.Id} advanced {car.Distance:F3} m past a {limit} m staging limit on road {lane.RoadIndex}.");
+                CheckArmClear(trip.Id, lane.RoadIndex, to, pose);
+                if (car.Distance > Tolerance)
+                    (movement.Turn == 1 ? stagedLeft : stagedRight).Add((trip.Id, index));
+            }
+        }
+        else if (movement.Inside && (stagedLeft.Contains((trip.Id, index)) || stagedRight.Contains((trip.Id, index))) &&
+            car.Distance > limit + Tolerance)
+            released.Add((trip.Id, index));
+
+        byte arms = (byte)((entryCleared ? 0 : 1 << (int)from) | (movement.Staged ? 0 : 1 << (int)to));
         vehicleArms[lane.RoadIndex] |= arms;
         if ((signal.VehicleArms & arms) != arms || ((signal.OpenArms | signal.OccupiedArms) & arms) != 0)
             Assert.Fail($"Trip {trip.Id} conflicts with a protected crossing on road {lane.RoadIndex} " +
                 $"({from} to {to}, open {signal.OpenArms}, occupied {signal.OccupiedArms}).");
         // Count real simultaneous movement, excluding reservations, stops, turns and overhangs.
-        if (index == car.RouteIndex && car.Speed > 0f && signal.Allows(from))
+        if (movement.Inside && movement.Turn == 2 && car.Speed > 0f && signal.Allows(from))
         {
-            if (arms == NorthSouth) parallelWalks[lane.RoadIndex] |= EastWest;
-            if (arms == EastWest) parallelWalks[lane.RoadIndex] |= NorthSouth;
+            parallelWalks[lane.RoadIndex] |= ((1 << (int)from) & NorthSouth) != 0 ? EastWest : NorthSouth;
         }
-        if (index <= car.RouteIndex) return; // Only the front bumper establishes a new entry.
+        if (index <= car.RouteIndex || car.Distance + pose.HalfLength <= lanes[car.LaneId].Length + Tolerance)
+            return; // Only a front bumper past the stop line establishes a new entry.
         if (signal.Allows(from) && signal.RightOnRedTripId != trip.Id) return;
 
         bool ns = from == RoadDirection.North || from == RoadDirection.South;
@@ -357,6 +436,57 @@ public sealed class CrosswalkCheck : IDisposable
             (ns ? signal.EastWest : signal.NorthSouth) != LightState.Green)
             Assert.Fail($"Trip {trip.Id} crossed an invalid stop signal on road {lane.RoadIndex} ({from} to {to}).");
         redTurns.Add((trip.Id, index));
+    }
+
+    void CheckGrants(in JunctionSignal signal)
+    {
+        int inside = 0;
+        bool platoon = false, turning = false;
+        for (int i = 0; i < signal.GrantCount; ++i)
+        {
+            uint id = signal.GrantAt(i);
+            var car = grants[id];
+            if (car.Connector < 0)
+                Assert.Fail($"Road {signal.RoadIndex} granted trip {id} without a matching vehicle movement.");
+            if (car.Inside)
+            {
+                ++inside;
+                turning |= car.Turn != 2;
+            }
+            for (int j = 0; j < i; ++j)
+            {
+                uint otherId = signal.GrantAt(j);
+                var other = grants[otherId];
+                if (!Compatible(car, other))
+                    Assert.Fail($"Conflicting grants on road {signal.RoadIndex} to trips {id} and {otherId}, " +
+                        $"connectors {car.Connector}/{other.Connector}, staged {car.Staged}/{other.Staged}.");
+                platoon |= car.Turn == 2 && car.Inside && other.Inside && car.Connector == other.Connector;
+            }
+        }
+        if (vehicleArms[signal.RoadIndex] != signal.VehicleArms)
+            Assert.Fail($"Road {signal.RoadIndex} reserved arms {signal.VehicleArms} for movements using {vehicleArms[signal.RoadIndex]}.");
+        maxGrants = math.max(maxGrants, signal.GrantCount);
+        maxInside = math.max(maxInside, inside);
+        if (platoon) ++platoonSamples;
+        if (platoon && turning) ++concurrentTurns;
+    }
+
+    bool Compatible(in Movement a, in Movement b)
+    {
+        ref var graph = ref roads.Value;
+        if (a.Approach == b.Approach || a.Exit == b.Exit)
+            return !(a.Staged && b.Staged) && a.Connector == b.Connector && a.Approach == b.Approach &&
+                a.Exit == b.Exit && graph.Crossover(a.Exit).x < 0;
+        if (a.To == b.To && ((int)a.From + 2) % 4 == (int)b.From &&
+            (a.Turn == 1 && a.Staged && b.Turn == 3 && graph.Crossover(a.Exit).y == b.Exit ||
+             b.Turn == 1 && b.Staged && a.Turn == 3 && graph.Crossover(b.Exit).y == a.Exit)) return true;
+        if (a.To == b.To && (graph.Crossover(a.Exit).x >= 0 || graph.Crossover(b.Exit).x >= 0 ||
+            graph.Sibling(a.Exit) == b.Exit)) return false;
+        if (a.From == b.From) return true; // Distinct approach lanes and independent exits.
+        if (((int)a.From + 2) % 4 != (int)b.From) return false;
+        // A released left crosses the opposing through lane and conflicts with
+        // a released opposing right. A staged turn stops short of its exit.
+        return a.Staged || b.Staged || (a.Turn == 1) == (b.Turn == 1);
     }
 
     public void AssertCoverage()
@@ -372,6 +502,15 @@ public sealed class CrosswalkCheck : IDisposable
             $"longest sampled all-red {maxAllRed:F3} s at 125 ms sample spacing.");
         Assert.AreEqual(16, cycled);
         Assert.GreaterOrEqual(clearances, cycled * 2);
+        UnityEngine.Debug.Log($"CITY GRANTS peak {maxGrants} grants, {maxInside} cars inside one junction, " +
+            $"{platoonSamples} through platoon samples, {concurrentTurns} alongside turns. " +
+            $"Staged {stagedLeft.Count} left and {stagedRight.Count} right turns, {released.Count} observed proceeding. " +
+            $"{clearedEntries} entry clearance checks, {walkingBehind} with pedestrians on the cleared arm.");
+        Assert.Greater(clearedEntries, 0);
+        Assert.Greater(concurrentTurns, 0, "Expected a straight platoon alongside a turn inside the same junction.");
+        Assert.Greater(stagedLeft.Count, 0);
+        Assert.Greater(stagedRight.Count, 0);
+        Assert.Greater(released.Count, 0);
         UnityEngine.Debug.Log($"CROSSWALKS {samples} samples, {moved.Count}/{previous.Count} walkers moved, " +
             $"{waitingSamples} waiting observations at {waitedAt.Count} signals, {crossings} crossings at " +
             $"{finishedAt.Count} signals, {redTurns.Count} right turns on red, {clearanceChecks} clearance checks. " +

@@ -1,3 +1,4 @@
+using Unity.Collections;
 using Unity.Entities;
 using Unity.Mathematics;
 
@@ -9,12 +10,17 @@ public enum SignalPhase : byte
     EastWestGreen, EastWestYellow, AllRedToNorthSouth, Walk
 }
 
-/// <summary>A signal controller for one road tile, with room for two compatible movements.</summary>
+/// <summary>Signal timing and the current permissions for one road tile.</summary>
 public struct JunctionSignal : IComponentData
 {
     public int RoadIndex;
     public uint OccupantTripId, SecondTripId;
     public uint RightOnRedTripId;
+    // Two common slots stay directly addressable. The city can admit a
+    // short queue on either through lane without allocating buffers per car.
+    public const int MaxGrants = 7;
+    FixedList32Bytes<uint> additional;
+    byte yielding, cleared;
     public float StartOffsetSeconds, Remaining;
     public SignalPhase Phase;
     public const byte NorthSouthArms = (1 << (int)RoadDirection.North) | (1 << (int)RoadDirection.South);
@@ -44,7 +50,52 @@ public struct JunctionSignal : IComponentData
     public bool PedestriansActive => Phase == SignalPhase.Walk || ProtectedArms != 0;
     byte started;
 
-    public bool HasGrant(uint id) => id != 0 && (id == OccupantTripId || id == SecondTripId);
+    public int GrantCount => OccupantTripId == 0 ? 0 : SecondTripId == 0 ? 1 : 2 + additional.Length;
+    public uint GrantAt(int index) => index == 0 ? OccupantTripId : index == 1 ? SecondTripId : additional[index - 2];
+
+    public bool HasGrant(uint id)
+    {
+        if (id == 0) return false;
+        if (id == OccupantTripId || id == SecondTripId) return true;
+        for (int i = 0; i < additional.Length; ++i) if (additional[i] == id) return true;
+        return false;
+    }
+
+    public bool IsWaitingTurn(uint id) => Matches(id, yielding);
+    public bool EntryCleared(uint id) => Matches(id, cleared);
+
+    bool Matches(uint id, byte mask)
+    {
+        if (mask == 0 || id == 0) return false;
+        for (int i = 0; i < GrantCount; ++i)
+            if ((mask & (1 << i)) != 0 && GrantAt(i) == id) return true;
+        return false;
+    }
+
+    public void AddGrants(NativeParallelHashSet<uint>.ParallelWriter set)
+    {
+        if (OccupantTripId != 0) set.Add(OccupantTripId);
+        if (SecondTripId != 0) set.Add(SecondTripId);
+        if (RightOnRedTripId != 0 && RightOnRedTripId != OccupantTripId) set.Add(RightOnRedTripId);
+        for (int i = 0; i < additional.Length; ++i) set.Add(additional[i]);
+    }
+
+    internal void ClearGrants()
+    {
+        OccupantTripId = SecondTripId = RightOnRedTripId = 0;
+        additional.Clear();
+        cleared = yielding = VehicleArms = 0;
+    }
+
+    internal void Grant(uint trip, byte arms, bool waiting, bool pastEntry = false)
+    {
+        if (waiting) yielding |= (byte)(1 << GrantCount);
+        if (pastEntry) cleared |= (byte)(1 << GrantCount);
+        if (OccupantTripId == 0) OccupantTripId = trip;
+        else if (SecondTripId == 0) SecondTripId = trip;
+        else additional.Add(trip);
+        VehicleArms |= arms;
+    }
 
     public LightState NorthSouth => Phase == SignalPhase.NorthSouthGreen ? LightState.Green :
         Phase == SignalPhase.NorthSouthYellow ? LightState.Yellow : LightState.Red;

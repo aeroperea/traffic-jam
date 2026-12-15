@@ -68,7 +68,7 @@ public partial struct VehicleSpawnSystem : ISystem
         if (available <= 0 || !graph.IsCreated) return;
 
         // Only sample nearby rear bumpers on ticks when a new trip is due.
-        bool lateral = graph.Value.LaneChanges.Length != 0;
+        bool lateral = graph.Value.FiveLane || graph.Value.LaneChanges.Length != 0;
         int missing = math.min(config.MaxVehicles, config.DistributedTarget) - active;
         bool distribute = missing > 0;
         bool pickups = distribute || !gates.IsEmptyIgnoreFilter;
@@ -313,7 +313,7 @@ public partial struct VehicleSpawnSystem : ISystem
             in VehicleTrip trip, in VehicleOrder order)
         {
             var entity = Commands.Instantiate(prefab.Value);
-            if (graph.LaneChanges.Length != 0) Commands.AddComponent<VehicleLaneChange>(entity);
+            if (graph.FiveLane || graph.LaneChanges.Length != 0) Commands.AddComponent<VehicleLaneChange>(entity);
             if (order.Requester != Entity.Null || order.Bay != Entity.Null)
                 Commands.AddComponent(entity, new VehicleRequester { Value = order.Requester, Bay = order.Bay });
             VehiclePose.Sample(ref graph, trip.StartLane, distance, out var position, out var rotation);
@@ -346,6 +346,10 @@ public partial struct VehicleSpawnSystem : ISystem
         bool Reserved(ref RoadGraph graph, int lane)
         {
             if (Bumpers.ContainsKey(lane) || Bumpers.ContainsKey(~lane)) return true;
+            // A curb driver may request a pass after this snapshot. Do not
+            // materialize a deferred inner-lane departure in its path.
+            int adjacent = graph.OtherLane(lane);
+            if (adjacent >= 0 && adjacent < lane && Bumpers.ContainsKey(adjacent)) return true;
             int sibling = graph.Sibling(lane);
             return sibling >= 0 && (Bumpers.ContainsKey(sibling) || Bumpers.ContainsKey(~sibling));
         }
@@ -442,7 +446,7 @@ public partial struct VehicleSpawnSystem : ISystem
                 // approach, including the sweep through the 10 m taper.
                 if (Graph.Value.TurnBranches.Length != 0)
                 {
-                    scale = math.min(scale, math.min(2.45f / prefab.Width, 6.6f / prefab.Length));
+                    scale = math.min(scale, math.min(2.45f / prefab.Width, RoadGraph.CityMaxLength / prefab.Length));
                     if (scale < 0.65f) continue;
                 }
                 if (scale > 0f && prefab.Value != Entity.Null && Entities.Exists(prefab.Value)) return true;

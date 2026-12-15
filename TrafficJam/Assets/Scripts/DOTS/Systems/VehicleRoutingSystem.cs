@@ -95,7 +95,7 @@ public partial struct VehicleRoutingSystem : ISystem
             var queues = new NativeList<int>(delaySeconds.Length, allocator);
             queues.Resize(delaySeconds.Length, NativeArrayOptions.ClearMemory);
             var grants = new NativeParallelHashSet<uint>(
-                math.max(1, signals.CalculateEntityCountWithoutFiltering() * 3), allocator);
+                math.max(1, signals.CalculateEntityCountWithoutFiltering() * JunctionSignal.MaxGrants), allocator);
             var protectedTrips = new CaptureGrants { Granted = grants.AsParallelWriter() }
                 .ScheduleParallel(signals, state.Dependency);
             var observations = new SampleQueues { Queues = queues }
@@ -276,7 +276,7 @@ public struct VehicleRouteSearch : System.IDisposable
             if (length >= size || lane.SuccessorCount != 1 ||
                 (uint)lane.FirstSuccessor >= (uint)network.Successors.Length) return false;
             id = network.Successors[lane.FirstSuccessor];
-            if ((uint)id >= (uint)size || !TryTravelTime(ref network, network.Lanes[id], out float time))
+            if ((uint)id >= (uint)size || !TryRouteCost(ref network, id, out float time))
                 return false;
             elapsed += time;
         }
@@ -360,7 +360,7 @@ public struct VehicleRouteSearch : System.IDisposable
         for (int i = index + 1; i < route.Length; ++i)
         {
             int id = route[i].LaneId;
-            if ((uint)id >= (uint)size || !TryTravelTime(ref network, network.Lanes[id], out float time))
+            if ((uint)id >= (uint)size || !TryRouteCost(ref network, id, out float time))
                 return false;
             current += time + delays[id];
             if (id != destination) waiting += delays[id];
@@ -409,6 +409,24 @@ public struct VehicleRouteSearch : System.IDisposable
         return math.isfinite(seconds);
     }
 
+    // Keep the cost lane-local. A lane change needs a gap in two queues,
+    // and a tight turn cannot be traversed at the through road's speed.
+    static bool TryRouteCost(ref RoadGraph network, int id, out float seconds)
+    {
+        ref var lane = ref network.Lanes[id];
+        if (!TryTravelTime(ref network, lane, out seconds)) return false;
+        if (!network.FiveLane) return true;
+        if ((uint)id < (uint)network.CrossoverStarts.Length && network.CrossoverStarts[id] != 0)
+            seconds += VehicleLaneChange.Duration;
+        else if (network.Roads[lane.RoadIndex].Type == RoadAuthoring.RoadType.Intersection &&
+            DirectionByteCodec.TryUnpack(lane.DirectionKey, out var to, out var from))
+        {
+            int turn = ((int)to - (int)from + 4) % 4;
+            if (turn != 2) seconds = math.max(seconds, lane.Length / RoadGraph.TurnSpeed(turn));
+        }
+        return true;
+    }
+
     bool AppendShortest(int start, int destination, DynamicBuffer<RouteLane> route,
         int insertUntil = 0, bool useTraffic = true, int prefix = -1, float budget = float.PositiveInfinity)
     {
@@ -436,7 +454,7 @@ public struct VehicleRouteSearch : System.IDisposable
             {
                 int next = network.Successors[lane.FirstSuccessor + i];
                 if ((uint)next >= (uint)visits.Length || visits[next].Search == searchId) continue;
-                if (!TryTravelTime(ref network, network.Lanes[next], out float seconds)) continue;
+                if (!TryRouteCost(ref network, next, out float seconds)) continue;
                 if (weighted) seconds += delays[next];
                 float elapsed = current.Seconds + seconds;
                 if (elapsed >= budget) continue;

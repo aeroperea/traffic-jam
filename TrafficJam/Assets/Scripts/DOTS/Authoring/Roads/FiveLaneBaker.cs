@@ -185,7 +185,9 @@ internal static class FiveLaneBaker
             float3 a = start;
             if (path.Entry == Rank.Center)
             {
-                a += 5f * heading;
+                // Fit a waiting car fully beyond the entry crosswalk while
+                // keeping the front wheels straight beside oncoming traffic.
+                a += 6.75f * heading;
                 Append(points, first, a);
             }
             const float quarter = 0.55228475f;

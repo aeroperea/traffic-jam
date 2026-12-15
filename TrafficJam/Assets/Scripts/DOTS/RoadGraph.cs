@@ -28,6 +28,10 @@ public struct RoadGraph
     // Optional authored circuit. Its last lane connects back to its first.
     public BlobArray<int> ClockwiseLoop;
     public int LoopEntrance, LoopExit;
+    public const float CityMaxLength = 6.6f;
+
+    // Speeds in m/s for the two bend radii on the 30 m city tiles.
+    public static float TurnSpeed(int movement) => movement == 3 ? 5.5f : 7.5f;
 
     public bool IsPocket(int lane) =>
         (uint)lane < (uint)TurnBranches.Length && TurnBranches[lane] < 0;

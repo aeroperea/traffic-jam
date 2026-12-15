@@ -48,9 +48,7 @@ public partial struct VehicleRoutingSystem
 
         void Execute(in JunctionSignal signal)
         {
-            if (signal.OccupantTripId != 0) Granted.Add(signal.OccupantTripId);
-            if (signal.SecondTripId != 0) Granted.Add(signal.SecondTripId);
-            if (signal.RightOnRedTripId != 0) Granted.Add(signal.RightOnRedTripId);
+            signal.AddGrants(Granted);
         }
     }
 

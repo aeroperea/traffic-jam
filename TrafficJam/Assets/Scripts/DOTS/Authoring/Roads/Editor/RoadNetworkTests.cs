@@ -272,6 +272,11 @@ public class RoadNetworkTests
         var queue = new List<(int lane, float distance, float length)>();
         var pocketTrips = new HashSet<uint>();
         var changedLanes = new HashSet<uint>();
+        var passing = new Dictionary<uint, (int Index, int Source, int Target)>();
+        int passes = 0, greenThrough = 0, stoppedOnGreen = 0;
+        var heads = new Dictionary<int, float>();
+        var stalledLaps = new List<string>();
+        int queued = 0, admitted = 0, sweepBusy = 0, sweepEmpty = 0, exitBusy = 0, junctionBusy = 0, empty = 0;
         var innerThrough = new HashSet<uint>();
         var outerThrough = new HashSet<uint>();
         var parallelTrips = new HashSet<uint>();
@@ -311,6 +316,13 @@ public class RoadNetworkTests
                 TrafficClearanceCheck.AssertSeparated(em, vehicles);
                 pedestrians.Sample(vehicles, byRoad);
                 residents.Sample(vehicles);
+                heads.Clear();
+                foreach (var entity in vehicles)
+                {
+                    var car = em.GetComponentData<VehicleState>(entity);
+                    if (!heads.TryGetValue(car.LaneId, out float end) || car.Distance > end)
+                        heads[car.LaneId] = car.Distance;
+                }
                 foreach (var entity in vehicles)
                 {
                     var trip = em.GetComponentData<VehicleTrip>(entity);
@@ -338,6 +350,22 @@ public class RoadNetworkTests
                     Assert.IsFalse(graph.Value.IsPocket(trip.StartLane), "Mid-fork departure");
                     Assert.AreEqual(-1, graph.Value.Crossover(trip.StartLane).x, "Mid-change departure");
                     if (graph.Value.Crossover(state.LaneId).x >= 0) changedLanes.Add(trip.Id);
+                    var change = em.GetComponentData<VehicleLaneChange>(entity);
+                    if (change.Active)
+                    {
+                        Assert.Zero(trip.ViaLoop, "The dedicated lap must stay on its planned lanes.");
+                        Assert.AreEqual(graph.Value.OtherLane(state.LaneId), change.TargetLane);
+                        Assert.Greater(change.TargetLane, state.LaneId, "Passes must move from curb to inner lane.");
+                        passing[trip.Id] = (state.RouteIndex, state.LaneId, change.TargetLane);
+                    }
+                    else if (passing.Remove(trip.Id, out var pass) && state.RouteIndex > pass.Index)
+                    {
+                        // An adaptive pass leaves a lateral edge in route history.
+                        // A planned crossover, proposal or cancelled sweep does not count.
+                        Assert.AreEqual(pass.Source, route[pass.Index].LaneId);
+                        Assert.AreEqual(pass.Target, route[pass.Index + 1].LaneId);
+                        ++passes;
+                    }
                     if (graph.Value.IsPocket(state.LaneId)) pocketTrips.Add(trip.Id);
                     var road = graph.Value.Roads[lane.RoadIndex];
                     if (road.Type == RoadAuthoring.RoadType.Intersection)
@@ -374,20 +402,50 @@ public class RoadNetworkTests
                         }
                         queue.Add((state.LaneId, state.Distance, length));
                         if (state.RouteIndex > 0 && state.Speed == 0f) stopped = true;
-                        if (state.Distance + 0.5f * length > lane.Length + 0.001f && state.RouteIndex + 1 < route.Length)
+                        if (state.RouteIndex + 1 < route.Length && lane.Length - state.Distance < 15f)
                         {
                             var next = graph.Value.Lanes[route[state.RouteIndex + 1].LaneId];
                             if (byRoad.TryGetValue(next.RoadIndex, out var signal))
                             {
-                                Assert.IsTrue(DirectionByteCodec.TryUnpack(next.DirectionKey, out _, out var from));
-                                Assert.IsTrue(signal.Allows(from) || signal.RightOnRedTripId == trip.Id,
-                                    "A front bumper passed a closed signal without permission.");
-                                Assert.IsTrue(signal.HasGrant(trip.Id));
+                                Assert.IsTrue(DirectionByteCodec.TryUnpack(next.DirectionKey, out var to, out var from));
+                                if (signal.Allows(from) && ((int)from + 2) % 4 == (int)to)
+                                {
+                                    ++greenThrough;
+                                    if (state.Speed <= 0.25f)
+                                    {
+                                        ++stoppedOnGreen;
+                                        int exit = route[state.RouteIndex + 2].LaneId;
+                                        int2 sweep = graph.Value.Crossover(exit);
+                                        if (heads[state.LaneId] > state.Distance) ++queued;
+                                        else if (signal.HasGrant(trip.Id)) ++admitted;
+                                        else if (sweep.x >= 0)
+                                        {
+                                            if (heads.ContainsKey(exit) || heads.ContainsKey(sweep.x) || heads.ContainsKey(sweep.y))
+                                                ++sweepBusy;
+                                            else ++sweepEmpty;
+                                        }
+                                        else if (heads.ContainsKey(exit)) ++exitBusy;
+                                        else if (signal.GrantCount != 0) ++junctionBusy;
+                                        else ++empty;
+                                    }
+                                }
+                                if (state.Distance + 0.5f * length > lane.Length + 0.001f)
+                                {
+                                    Assert.IsTrue(signal.Allows(from) || signal.RightOnRedTripId == trip.Id,
+                                        "A front bumper passed a closed signal without permission.");
+                                    Assert.IsTrue(signal.HasGrant(trip.Id));
+                                }
                             }
                         }
                     }
                     if (trip.ViaLoop != 0)
                     {
+                        if (frame == 2399 && state.Speed <= 0.25f && stalledLaps.Count < 4 && state.RouteIndex + 2 < route.Length)
+                        {
+                            int exit = route[state.RouteIndex + 2].LaneId;
+                            stalledLaps.Add($"trip {trip.Id} lane {state.LaneId} at {state.Distance:F1} m, " +
+                                $"next {route[state.RouteIndex + 1].LaneId}/{exit}, crossover {graph.Value.Crossover(exit).x >= 0}");
+                        }
                         int index = 0;
                         while (index < route.Length && route[index].LaneId != graph.Value.ClockwiseLoop[0]) index++;
                         Assert.Less(index + 12, route.Length);
@@ -440,6 +498,11 @@ public class RoadNetworkTests
         Debug.Log($"CITY LANES {pocketTrips.Count} trips used a left pocket, {parallelTrips.Count} trips sampled side by side, {beside} samples with adjacent lanes both crossing.");
         Assert.Greater(pocketTrips.Count, 0);
         Debug.Log($"CITY THROUGH {outerThrough.Count} trips on outer throughs, {innerThrough.Count} on inner throughs, {changedLanes.Count} changed lanes between junctions.");
+        Debug.Log($"CITY FLOW {passes} completed adaptive passes, {stoppedOnGreen}/{greenThrough} straight approach samples stopped on green within 15 m of the line.");
+        Debug.Log($"CITY WAITS {queued} behind a leader, {admitted} already granted. " +
+            $"Queue heads awaiting a crossover with occupied/empty lanes {sweepBusy}/{sweepEmpty}, " +
+            $"occupied straight exit {exitBusy}, empty straight exit with/without other grants {junctionBusy}/{empty}.");
+        if (stalledLaps.Count != 0) Debug.Log($"CITY LAPS stopped at last sample. {string.Join(" | ", stalledLaps)}");
         Assert.Greater(innerThrough.Count, 0);
         Assert.Greater(outerThrough.Count, 0);
         Assert.Greater(changedLanes.Count, 0);

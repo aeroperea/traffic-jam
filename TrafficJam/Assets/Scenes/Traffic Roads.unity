@@ -4769,7 +4769,7 @@ MonoBehaviour:
   braking: 7.5
   vehicleLength: 5.5
   minGap: 1.8
-  greenSeconds: 19
+  greenSeconds: 17
   yellowSeconds: 2
   clearanceSeconds: 1
   walkSeconds: 6

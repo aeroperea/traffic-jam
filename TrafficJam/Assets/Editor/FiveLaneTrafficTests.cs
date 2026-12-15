@@ -13,7 +13,7 @@ public class FiveLaneTrafficTests
 
     // Local ordinals 0 and 2 are the curb and inner lanes. The split adds
     // pocket 4, or the inner lane itself becomes the turn lane at a T.
-    void Build(bool terminal = false, bool parallel = false)
+    void Build(bool terminal = false, bool parallel = false, bool opposing = false)
     {
         using var builder = new BlobBuilder(Allocator.Temp);
         ref var root = ref builder.ConstructRoot<RoadGraph>();
@@ -32,7 +32,10 @@ public class FiveLaneTrafficTests
                 Length = 30, SpeedLimitKph = 36
             };
         lanes[5].DirectionKey = lanes[6].DirectionKey = DirectionByteCodec.Pack(RoadDirection.South, RoadDirection.North);
+        if (opposing) lanes[6].DirectionKey = DirectionByteCodec.Pack(RoadDirection.North, RoadDirection.South);
         lanes[7].DirectionKey = DirectionByteCodec.Pack(RoadDirection.West, RoadDirection.North);
+        if (opposing) lanes[7].DirectionKey = DirectionByteCodec.Pack(RoadDirection.East, RoadDirection.South);
+        lanes[7].Length = 13.35f;
         lanes[8].DirectionKey = DirectionByteCodec.Pack(RoadDirection.East, RoadDirection.North);
         lanes[9].SuccessorCount = lanes[14].SuccessorCount = 1;
         lanes[11].FirstSuccessor = lanes[13].FirstSuccessor = 1;
@@ -92,6 +95,140 @@ public class FiveLaneTrafficTests
     {
         system.Update(world.Unmanaged);
         return em.GetComponentData<JunctionSignal>(light);
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public void ThroughQueueEntersWithItsLeaderStillInsideIfTheWholeGroupFits(bool parallel)
+    {
+        Build(parallel: parallel);
+        var leader = Add(1, 28, 0, 5, 9, 15);
+        em.SetComponentData(leader, new VehicleState { LaneId = 5, RouteIndex = 1, Distance = 12, Speed = 8 });
+        var following = Add(2, 28, 0, 5, 9, 15);
+        Add(3, 28, 2, 6, 11);
+        var downstream = Add(4, 12, 9, 15);
+        Assert.IsFalse(Step().HasGrant(2), "Ten metres of storage cannot take two cars and their gaps.");
+        Assert.AreEqual(0f, em.GetComponentData<VehicleMotionLimit>(following).MaxAdvance);
+        em.SetComponentData(downstream, new VehicleState { LaneId = 9, Distance = 17 });
+        var grants = Step();
+        Assert.AreEqual(3, grants.GrantCount);
+        Assert.IsTrue(grants.HasGrant(1) && grants.HasGrant(2) && grants.HasGrant(3));
+        Assert.Greater(em.GetComponentData<VehicleMotionLimit>(following).TargetSpeed, 0f);
+        Assert.AreEqual(8.2f, em.GetComponentData<VehicleMotionLimit>(following).MaxAdvance, 0.001f);
+    }
+
+    [TestCase(0, 7, 20)]
+    [TestCase(4, 8, 21)]
+    public void TurnQueueFollowsAReleasedLeaderPastTheYieldPoint(int approach, int connector, int exit)
+    {
+        Build();
+        var lead = Add(1, 28, approach, connector, exit);
+        var next = Add(2, 28, approach, connector, exit);
+        em.SetComponentData(lead, new VehicleState { LaneId = connector, Distance = 5, RouteIndex = 1 });
+        Assert.IsFalse(Step().HasGrant(2));
+        em.SetComponentData(lead, new VehicleState { LaneId = connector, Distance = 8, Speed = 5, RouteIndex = 1 });
+        Assert.IsTrue(Step().HasGrant(2));
+        Assert.AreEqual(4.2f, em.GetComponentData<VehicleMotionLimit>(next).MaxAdvance, 0.001f);
+    }
+
+    [TestCase(0, 7, 20, RoadDirection.West, 6.675f)]
+    [TestCase(4, 8, 21, RoadDirection.East, 6.7f)]
+    public void GreenTurnPullsUpAndWaitsForExitWalkerThenClearsOnYellow(
+        int approach, int connector, int exit, RoadDirection crossing, float stop)
+    {
+        Build();
+        var car = Add(1, 28, approach, connector, exit);
+        byte arm = (byte)(1 << (int)crossing);
+        var signal = em.GetComponentData<JunctionSignal>(light);
+        signal.OccupiedArms = (byte)(arm | 1);
+        em.SetComponentData(light, signal);
+        Assert.AreEqual(0, Step().GrantCount, "Waiting must happen behind an occupied entry.");
+        signal.OccupiedArms = arm;
+        em.SetComponentData(light, signal);
+        signal = Step();
+        Assert.IsTrue(signal.IsWaitingTurn(1));
+        Assert.AreEqual(1, signal.VehicleArms);
+        Assert.AreEqual(stop + 2f, em.GetComponentData<VehicleMotionLimit>(car).MaxAdvance);
+        em.SetComponentData(car, new VehicleState { LaneId = connector, RouteIndex = 1, Distance = stop });
+        signal.Phase = SignalPhase.NorthSouthYellow;
+        em.SetComponentData(light, signal);
+        var waiting = Step();
+        Assert.IsTrue(waiting.IsWaitingTurn(1));
+        Assert.IsTrue(waiting.EntryCleared(1));
+        Assert.AreEqual(0, waiting.VehicleArms);
+        Assert.AreEqual(0f, em.GetComponentData<VehicleMotionLimit>(car).MaxAdvance);
+        signal.OccupiedArms = 0;
+        em.SetComponentData(light, signal);
+        signal = Step();
+        Assert.IsTrue(signal.HasGrant(1) && !signal.IsWaitingTurn(1));
+        Assert.AreEqual(arm, signal.VehicleArms);
+        Assert.Greater(em.GetComponentData<VehicleMotionLimit>(car).TargetSpeed, 0f);
+    }
+
+    [Test]
+    public void LargeRightTurnWaitsOutsideUntilTheCrossingIsClear()
+    {
+        Build();
+        var truck = Add(1, 26.7f, 0, 7, 20);
+        em.SetComponentData(truck, new VehicleSize { Length = 6.6f, Width = 2.45f });
+        var signal = em.GetComponentData<JunctionSignal>(light);
+        signal.RequestedArms = 1 << (int)RoadDirection.West;
+        em.SetComponentData(light, signal);
+        Assert.AreEqual(0, Step().GrantCount);
+        Assert.Less(em.GetComponentData<VehicleMotionLimit>(truck).MaxAdvance, 0.001f);
+        signal.RequestedArms = 0;
+        em.SetComponentData(light, signal);
+        Assert.IsTrue(Step().HasGrant(1));
+    }
+
+    [TestCase(9)]
+    [TestCase(11)]
+    public void RollingMergeFollowsEitherLeaderIfItBrakesAfterAdmission(int lane)
+    {
+        Build();
+        var car = Add(1, 28, 0, 5, 13, 17);
+        var ahead = Add(2, 17, lane, lane == 9 ? 15 : 17);
+        em.SetComponentData(ahead, new VehicleState { LaneId = lane, Distance = 17f, Speed = 7f });
+        Assert.IsTrue(Step().HasGrant(1));
+        em.SetComponentData(car, new VehicleState { LaneId = 13, RouteIndex = 2, Distance = 6f });
+        em.SetComponentData(ahead, new VehicleState { LaneId = lane, Distance = 17f });
+        Step();
+        Assert.AreEqual(4.2f, em.GetComponentData<VehicleMotionLimit>(car).MaxAdvance, 0.001f);
+        Assert.Greater(em.GetComponentData<VehicleMotionLimit>(ahead).MaxAdvance, 0f);
+    }
+
+    [Test]
+    public void LeftStagesBesideOpposingRightAndRechecksTheSharedExitBeforeMerging()
+    {
+        Build(opposing: true);
+        var left = Add(1, 28, 4, 8, 14, 15);
+        var right = Add(2, 28, 1, 7, 9, 15);
+        var signal = Step();
+        Assert.IsTrue(signal.HasGrant(2) && signal.IsWaitingTurn(1));
+        em.SetComponentData(left, new VehicleState { LaneId = 8, RouteIndex = 1, Distance = 6.7f });
+        em.SetComponentData(right, new VehicleState { LaneId = 9, RouteIndex = 2, Distance = 5, Speed = 5 });
+        Assert.IsTrue(Step().IsWaitingTurn(1));
+        Assert.AreEqual(0f, em.GetComponentData<VehicleMotionLimit>(left).MaxAdvance);
+        em.SetComponentData(right, new VehicleState { LaneId = 9, RouteIndex = 2, Distance = 14, Speed = 5 });
+        Assert.IsFalse(Step().IsWaitingTurn(1));
+        Assert.Greater(em.GetComponentData<VehicleMotionLimit>(left).TargetSpeed, 0f);
+    }
+
+    [Test]
+    public void OlderLeftTurnWaitsInsideUntilOpposingThroughTrafficClears()
+    {
+        Build(opposing: true);
+        var left = Add(1, 28, 4, 8, 21);
+        var through = Add(2, 28, 1, 6, 11);
+        var signal = Step();
+        Assert.IsTrue(signal.HasGrant(2) && signal.IsWaitingTurn(1));
+        em.SetComponentData(left, new VehicleState { LaneId = 8, RouteIndex = 1, Distance = 6.7f });
+        em.SetComponentData(through, new VehicleState { LaneId = 6, RouteIndex = 1, Distance = 24 });
+        Assert.IsTrue(Step().IsWaitingTurn(1));
+        Assert.AreEqual(0f, em.GetComponentData<VehicleMotionLimit>(left).MaxAdvance);
+        em.SetComponentData(through, new VehicleState { LaneId = 11, RouteIndex = 2, Distance = 3 });
+        Assert.IsFalse(Step().IsWaitingTurn(1));
+        Assert.Greater(em.GetComponentData<VehicleMotionLimit>(left).TargetSpeed, 0f);
     }
 
     [TestCase(0, 5, 9, 2, 6, 11, false)]  // Through and through
