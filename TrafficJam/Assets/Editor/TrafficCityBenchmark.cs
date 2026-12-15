@@ -45,8 +45,10 @@ public static class TrafficCityBenchmark
                 $"fleet={spawner.carPrefabs.Length} speed={walking.speed} dt={Step} warmup={WarmTicks} samples={Ticks} runs={Runs}");
             var medians = new double[Runs];
             var pooled = new double[Runs * Ticks];
+            var load = default(TrafficBenchmarkLoad);
             for (int run = 0; run <= Runs; ++run)
             {
+                if (run == 1) load = TrafficBenchmarkLoad.Start();
                 using var world = new World("City benchmark");
                 var em = world.EntityManager;
                 var owner = em.CreateEntity(typeof(RoadNetwork), typeof(ResidentNetwork), typeof(PedestrianNetwork),
@@ -73,6 +75,7 @@ public static class TrafficCityBenchmark
                 }
                 var times = new double[Ticks];
                 Measure(world, owner, times, run);
+                if (run == Runs) load.Report("city");
                 if (run == 0) continue;
                 Array.Copy(times, 0, pooled, (run - 1) * Ticks, Ticks);
                 var raw = new StringBuilder($"CITYBENCH run={run} tick_us");
@@ -180,4 +183,39 @@ public static class TrafficCityBenchmark
         if (trips.Length != Population || departures < 10 || active < 5 || pedestrians < 110 || walking == 0 || boarding == 0)
             throw new InvalidOperationException("City simulation workload missing.");
     }
+}
+
+// Read OS counters outside the timed ticks only. Count activity from the rest of
+// the machine, including processes that start and finish during the sample window.
+internal struct TrafficBenchmarkLoad
+{
+#if UNITY_EDITOR_WIN
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+
+    long total, busy, own;
+    bool valid;
+
+    public static TrafficBenchmarkLoad Start()
+    {
+        using var process = System.Diagnostics.Process.GetCurrentProcess();
+        long used = process.TotalProcessorTime.Ticks;
+        bool ok = GetSystemTimes(out long idle, out long kernel, out long user);
+        return new TrafficBenchmarkLoad {
+            total = kernel + user, busy = kernel + user - idle, own = used, valid = ok
+        };
+    }
+
+    public void Report(string workload)
+    {
+        var end = Start();
+        long elapsed = end.total - total;
+        double other = 100.0 * Math.Max(0L, end.busy - busy - (end.own - own)) / elapsed;
+        bool quiet = valid && end.valid && elapsed > 0 && other <= 10;
+        Debug.Log($"BENCHLOAD {workload} external_cpu_percent={other:F2} quiet={quiet}");
+    }
+#else
+    public static TrafficBenchmarkLoad Start() => default;
+    public void Report(string workload) => Debug.Log($"BENCHLOAD {workload} external_cpu_percent=unknown quiet=False");
+#endif
 }

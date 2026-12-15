@@ -36,10 +36,13 @@ public static class TrafficScaleBenchmark
             var medians = new double[Runs];
             var means = new double[Runs];
             var samples = new double[Runs * Ticks];
+            var load = default(TrafficBenchmarkLoad);
             for (int run = 0; run <= Runs; ++run)
             {
+                if (run == 1) load = TrafficBenchmarkLoad.Start();
                 var times = new double[Ticks];
                 Measure(roads, domain, times, run);
+                if (run == Runs) load.Report("scale");
                 if (run == 0) continue;
                 Array.Copy(times, 0, samples, (run - 1) * Ticks, Ticks);
                 var raw = new StringBuilder($"BENCH run={run} tick_us");
