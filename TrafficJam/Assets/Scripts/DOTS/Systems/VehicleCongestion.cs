@@ -1,6 +1,8 @@
+using System.Threading;
 using Unity.Burst;
 using Unity.Burst.Intrinsics;
 using Unity.Collections;
+using Unity.Collections.LowLevel.Unsafe;
 using Unity.Entities;
 using Unity.Jobs;
 using Unity.Mathematics;
@@ -10,30 +12,30 @@ public partial struct VehicleRoutingSystem
     [BurstCompile]
     partial struct SampleQueues : IJobEntity
     {
-        public NativeParallelMultiHashMap<int, byte>.ParallelWriter Queues;
+        // Fixed length for this sample. The only writes are atomic integer sums.
+        [NativeDisableParallelForRestriction] public NativeList<int> Queues;
 
         void Execute(in VehicleTrip trip, in VehicleState car)
         {
-            if (trip.Status != TripStatus.Driving || car.Speed >= 4f) return;
+            if (trip.Status != TripStatus.Driving || car.Speed >= 4f ||
+                (uint)car.LaneId >= (uint)Queues.Length) return;
             // Estimate a two-second discharge headway at rest, tapering to zero at 4 m/s.
-            // Quarter-second units keep sums deterministic under parallel insertion.
+            // Quarter-second units keep sums independent of worker ordering.
             int quarters = (int)math.round(8f * math.saturate(1f - car.Speed * 0.25f));
-            if (quarters > 0) Queues.Add(car.LaneId, (byte)quarters);
+            if (quarters > 0) Interlocked.Add(ref Queues.ElementAt(car.LaneId), quarters);
         }
     }
 
     [BurstCompile]
     struct UpdateDelays : IJobParallelFor
     {
-        [ReadOnly] public NativeParallelMultiHashMap<int, byte> Queues;
+        [ReadOnly] public NativeList<int> Queues;
         public NativeArray<float> Delays;
         public bool Reset;
 
         public void Execute(int lane)
         {
-            int quarters = 0;
-            foreach (var value in Queues.GetValuesForKey(lane)) quarters += value;
-            float observed = quarters * 0.25f;
+            float observed = Queues[lane] * 0.25f;
             float estimate = Reset ? observed : math.lerp(Delays[lane], observed, 0.5f);
             Delays[lane] = estimate < 0.05f ? 0f : estimate;
         }
@@ -58,8 +60,7 @@ public partial struct VehicleRoutingSystem
         [ReadOnly] public BlobAssetReference<RoadGraph> Graph;
         [ReadOnly] public NativeArray<float> Delays;
         [ReadOnly] public NativeParallelHashSet<uint> Granted;
-        [ReadOnly] public ComponentLookup<VehicleLaneChange> Changes;
-        [ReadOnly] public EntityTypeHandle Entities;
+        [ReadOnly] public ComponentTypeHandle<VehicleLaneChange> Changes;
         [ReadOnly] public ComponentTypeHandle<VehicleTrip> Trips;
         [ReadOnly] public ComponentTypeHandle<VehicleState> States;
         [ReadOnly] public ComponentTypeHandle<VehicleSize> Sizes;
@@ -74,7 +75,7 @@ public partial struct VehicleRoutingSystem
             var trips = chunk.GetNativeArray(ref Trips);
             var states = chunk.GetNativeArray(ref States);
             var sizes = chunk.GetNativeArray(ref Sizes);
-            var entities = chunk.GetNativeArray(Entities);
+            var changes = chunk.GetNativeArray(ref Changes);
             var routes = chunk.GetBufferAccessorRW(ref Routes);
             var indices = new ChunkEntityEnumerator(useEnabledMask, chunkEnabledMask, chunk.Count);
             var search = new VehicleRouteSearch(Graph, Delays);
@@ -82,11 +83,10 @@ public partial struct VehicleRoutingSystem
             {
                 var trip = trips[i];
                 if ((trip.Id & 3u) != Cohort || trip.Status != TripStatus.Driving || trip.Id == 0 ||
-                    trip.ViaLoop != 0 || Granted.Contains(trip.Id)) continue;
+                    trip.ViaLoop != 0 || (changes.Length != 0 && changes[i].Active)) continue;
                 var car = states[i];
                 var route = routes[i];
-                if (!CanChange(ref graph, car, sizes[i], route)) continue;
-                if (Changes.TryGetComponent(entities[i], out var change) && change.Active) continue;
+                if (!CanChange(ref graph, car, sizes[i], route) || Granted.Contains(trip.Id)) continue;
                 search.TryImprove(car.RouteIndex, trip.DestinationLane, route);
             }
             search.Dispose();

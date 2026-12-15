@@ -31,6 +31,8 @@ public struct RoadTile
     public RoadAuthoring.RoadType Type;
 }
 
+public enum RoadAxis : byte { None, North, East, South, West }
+
 /// <summary>A directed lane or one legal movement across a junction.</summary>
 public struct RoadLane
 {
@@ -42,6 +44,9 @@ public struct RoadLane
     public ushort SuccessorCount;
     // World entry/exit sides, encoded with DirectionByteCodec. Multiple lanes can share a key.
     public byte DirectionKey;
+    // Use the three padding bytes to avoid a tile lookup and curve sampling on straights.
+    public RoadAxis Axis;
+    public ushort SpeedLimitKph;
 }
 
 public struct RoadSample

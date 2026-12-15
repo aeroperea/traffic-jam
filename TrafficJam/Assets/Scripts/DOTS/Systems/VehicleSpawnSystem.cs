@@ -24,7 +24,7 @@ public static class CurbParking
 [UpdateInGroup(typeof(TrafficSimulationGroup), OrderFirst = true)]
 public partial struct VehicleSpawnSystem : ISystem
 {
-    EntityQuery vehicles;
+    EntityQuery vehicles, gates;
     float countdown;
 
     [BurstCompile]
@@ -33,6 +33,7 @@ public partial struct VehicleSpawnSystem : ISystem
         state.RequireForUpdate<TrafficDemand>();
         state.RequireForUpdate<RoadNetwork>();
         vehicles = SystemAPI.QueryBuilder().WithAll<Car, VehicleState>().Build();
+        gates = SystemAPI.QueryBuilder().WithAll<DepartureGate>().Build();
     }
 
     [BurstCompile]
@@ -49,10 +50,13 @@ public partial struct VehicleSpawnSystem : ISystem
         if (available <= 0 || !graph.IsCreated) return;
 
         // Only sample nearby rear bumpers on ticks when a new trip is due.
-        var bumpers = new NativeParallelMultiHashMap<int, float>(math.max(1, 3 * active), state.WorldUpdateAllocator);
+        bool lateral = graph.Value.LaneChanges.Length != 0;
+        bool pickups = !gates.IsEmptyIgnoreFilter;
+        int entries = 1 + (lateral ? 1 : 0) + (pickups ? 1 : 0);
+        var bumpers = new NativeParallelMultiHashMap<int, float>(math.max(1, entries * active), state.WorldUpdateAllocator);
         var snapshot = new CheckStarts
         {
-            Bumpers = bumpers.AsParallelWriter(),
+            Bumpers = bumpers.AsParallelWriter(), Lateral = lateral, Pickups = pickups,
             Changes = SystemAPI.GetComponentLookup<VehicleLaneChange>(true),
             Routes = SystemAPI.GetBufferLookup<RouteLane>(true), MaxLength = config.VehicleLength
         }.ScheduleParallel(state.Dependency);
@@ -63,6 +67,7 @@ public partial struct VehicleSpawnSystem : ISystem
             LoopEvery = config.LoopEvery,
             Gates = SystemAPI.GetBufferLookup<DepartureGate>(),
             Orders = SystemAPI.GetBufferLookup<VehicleOrder>(),
+            Entities = SystemAPI.GetEntityStorageInfoLookup(),
             Bays = SystemAPI.GetComponentLookup<ParkingBay>(),
             Commands = SystemAPI.GetSingleton<EndFixedStepSimulationEntityCommandBufferSystem.Singleton>()
                 .CreateCommandBuffer(state.WorldUnmanaged)
@@ -76,15 +81,16 @@ public partial struct VehicleSpawnSystem : ISystem
         [ReadOnly] public ComponentLookup<VehicleLaneChange> Changes;
         [ReadOnly] public BufferLookup<RouteLane> Routes;
         public float MaxLength;
+        public bool Lateral, Pickups;
 
         void Execute(Entity entity, in VehicleState vehicle, in VehicleSize size)
         {
             float rear = vehicle.Distance - 0.5f * (size.Length > 0 ? size.Length : MaxLength);
             Bumpers.Add(vehicle.LaneId, rear);
             // A pickup must not materialize ahead of a committed vehicle leaving a junction.
-            if (Routes.TryGetBuffer(entity, out var route) && (uint)(vehicle.RouteIndex + 1) < route.Length)
+            if (Pickups && Routes.TryGetBuffer(entity, out var route) && (uint)(vehicle.RouteIndex + 1) < route.Length)
                 Bumpers.Add(~route[vehicle.RouteIndex + 1].LaneId, 0);
-            if (Changes.TryGetComponent(entity, out var change) && change.Active)
+            if (Lateral && Changes.TryGetComponent(entity, out var change) && change.Active)
                 Bumpers.Add(change.TargetLane, rear);
         }
     }
@@ -99,6 +105,7 @@ public partial struct VehicleSpawnSystem : ISystem
         public EntityCommandBuffer Commands;
         public BufferLookup<DepartureGate> Gates;
         public BufferLookup<VehicleOrder> Orders;
+        [ReadOnly] public EntityStorageInfoLookup Entities;
         public ComponentLookup<ParkingBay> Bays;
 
         void Execute(Entity owner, ref TrafficDemand demand, in DynamicBuffer<TrafficPrefab> prefabs)
@@ -127,9 +134,9 @@ public partial struct VehicleSpawnSystem : ISystem
                 bool curb = entrance >= boundaries;
                 int start = curb ? gates[entrance].Lane : graph.Entrances[entrance];
                 demand.NextEntrance = (demand.NextEntrance + 1) % count;
-                if ((uint)start >= (uint)graph.Lanes.Length) continue;
+                bool validStart = (uint)start < (uint)graph.Lanes.Length;
                 uint id = demand.LastId == uint.MaxValue ? 1 : demand.LastId + 1;
-                if (curb && (Bumpers.ContainsKey(start) || Bumpers.ContainsKey(~start))) continue;
+                if (curb && validStart && (Bumpers.ContainsKey(start) || Bumpers.ContainsKey(~start))) continue;
                 // Count successful departures on this approach only, independent of other queues.
                 bool onApproach = !curb && hasLoop && start == graph.LoopEntrance;
                 bool viaLoop = onApproach && demand.LoopApproachCount % (uint)LoopEvery == 0;
@@ -137,10 +144,11 @@ public partial struct VehicleSpawnSystem : ISystem
                 // laps, but even a loop-every-car demo must give the queue a turn.
                 VehicleOrder order = default;
                 if (bookings && (!viaLoop || (LoopEvery == 1 && (demand.LoopApproachCount & 1) != 0)))
-                    order = PeekOrder(gates[entrance]);
+                    order = PeekOrder(ref gates.ElementAt(entrance), validStart);
                 bool booked = order.Requester != Entity.Null;
                 if (!booked && curb) continue;
-                if (!TryModel(prefabs, id, order.Bay, out var prefab, out float scale))
+                if (!validStart || (booked && (uint)order.DestinationLane >= (uint)graph.Lanes.Length) ||
+                    !TryModel(prefabs, id, order.Bay, out var prefab, out float scale))
                 {
                     if (booked)
                     {
@@ -164,6 +172,7 @@ public partial struct VehicleSpawnSystem : ISystem
                 if (booked) TakeOrder(ref gates.ElementAt(entrance), order.Bay);
                 if (onApproach) ++demand.LoopApproachCount;
                 var entity = Commands.Instantiate(prefab.Value);
+                if (graph.LaneChanges.Length != 0) Commands.AddComponent<VehicleLaneChange>(entity);
                 if (booked) Commands.AddComponent(entity, new VehicleRequester { Value = order.Requester, Bay = order.Bay });
                 float distance = curb ? graph.Lanes[start].Length * 0.5f : 0;
                 VehiclePose.Sample(ref graph, start, distance, out var position, out var rotation);
@@ -195,19 +204,29 @@ public partial struct VehicleSpawnSystem : ISystem
             {
                 prefab = prefabs[(first + n) % prefabs.Length];
                 if (bay != Entity.Null) scale = CurbParking.ScaleFor(prefab);
-                if (scale > 0f) return true;
+                if (scale > 0f && prefab.Value != Entity.Null && Entities.Exists(prefab.Value)) return true;
             }
             return false;
         }
 
-        VehicleOrder PeekOrder(DepartureGate gate)
+        VehicleOrder PeekOrder(ref DepartureGate gate, bool validStart)
         {
-            if (gate.Queue == Entity.Null) return default;
-            var orders = Orders[gate.Queue];
-            if (orders.Length == 0) return default;
-            var order = orders[gate.Head];
-            if (order.Bay != Entity.Null && Bays.TryGetComponent(order.Bay, out var bay) && bay.Reserved) return default;
-            return order;
+            if (gate.Queue == Entity.Null || !Orders.TryGetBuffer(gate.Queue, out var orders)) return default;
+            if ((uint)gate.Head >= orders.Length) gate.Head = 0;
+            // A cancelled passenger must neither block the FIFO nor reserve a bay.
+            while (orders.Length > 0)
+            {
+                var order = orders[gate.Head];
+                if (order.Requester != Entity.Null && Entities.Exists(order.Requester))
+                {
+                    if (validStart && (uint)order.DestinationLane < (uint)Graph.Value.Lanes.Length &&
+                        order.Bay != Entity.Null && Bays.TryGetComponent(order.Bay, out var bay) && bay.Reserved)
+                        return default;
+                    return order;
+                }
+                TakeOrder(ref gate, Entity.Null);
+            }
+            return default;
         }
 
         void TakeOrder(ref DepartureGate gate, Entity bay)
@@ -251,31 +270,73 @@ public partial struct VehicleSpawnSystem : ISystem
 [UpdateAfter(typeof(VehicleProgressSystem))]
 public partial struct VehicleRetirementSystem : ISystem
 {
+    EntityQuery parked, trips, cancelled;
+    ComponentTypeSet driving;
+
     [BurstCompile]
-    public void OnCreate(ref SystemState state) { }
+    public void OnCreate(ref SystemState state)
+    {
+        parked = SystemAPI.QueryBuilder().WithAllRW<ParkedVehicle>().Build();
+        cancelled = SystemAPI.QueryBuilder().WithAll<VehicleRequester>().WithNone<VehicleTrip>().Build();
+        trips = SystemAPI.QueryBuilder().WithAll<VehicleTrip>().WithAny<Car, VehicleRequester>().Build();
+        var components = new FixedList128Bytes<ComponentType>
+        {
+            ComponentType.ReadWrite<Car>(), ComponentType.ReadWrite<VehicleTrip>(),
+            ComponentType.ReadWrite<VehicleState>(), ComponentType.ReadWrite<VehicleRequester>(),
+            ComponentType.ReadWrite<RouteLane>(), ComponentType.ReadWrite<NeedsVehicleRoute>(),
+            ComponentType.ReadWrite<VehicleLaneChange>(), ComponentType.ReadWrite<VehicleMotion>(),
+            ComponentType.ReadWrite<VehicleMotionLimit>()
+        };
+        driving = new ComponentTypeSet(components);
+    }
 
     [BurstCompile]
     public void OnUpdate(ref SystemState state)
     {
         var end = SystemAPI.GetSingleton<EndFixedStepSimulationEntityCommandBufferSystem.Singleton>();
-        state.Dependency = new Depart
+        var dependency = state.Dependency;
+        var departures = dependency;
+        if (!cancelled.IsEmptyIgnoreFilter)
+            departures = new Cancel
+            {
+                Bays = SystemAPI.GetComponentLookup<ParkingBay>(true),
+                Commands = end.CreateCommandBuffer(state.WorldUnmanaged).AsParallelWriter()
+            }.ScheduleParallel(cancelled, dependency);
+        if (!parked.IsEmptyIgnoreFilter)
         {
-            Bays = SystemAPI.GetComponentLookup<ParkingBay>(true), Delta = SystemAPI.Time.DeltaTime,
-            Commands = end.CreateCommandBuffer(state.WorldUnmanaged).AsParallelWriter()
-        }.ScheduleParallel(state.Dependency);
-        state.Dependency = new Retire
+            var depart = new Depart
+            {
+                Bays = SystemAPI.GetComponentLookup<ParkingBay>(true), Delta = SystemAPI.Time.DeltaTime,
+                Poses = SystemAPI.GetComponentLookup<LocalTransform>(true),
+                Commands = end.CreateCommandBuffer(state.WorldUnmanaged).AsParallelWriter()
+            };
+            var handle = parked.CalculateChunkCountWithoutFiltering() == 1
+                ? depart.Schedule(parked, dependency) : depart.ScheduleParallel(parked, dependency);
+            departures = Unity.Jobs.JobHandle.CombineDependencies(departures, handle);
+        }
+        if (trips.IsEmptyIgnoreFilter)
         {
+            state.Dependency = departures;
+            return;
+        }
+        var retire = new Retire
+        {
+            Driving = driving,
             Graph = SystemAPI.TryGetSingleton<RoadNetwork>(out var roads) ? roads.Graph : default,
             Riders = SystemAPI.GetComponentLookup<VehicleRequester>(true),
             Transforms = SystemAPI.GetComponentLookup<LocalTransform>(true),
             Bays = SystemAPI.GetComponentLookup<ParkingBay>(true),
             Commands = end.CreateCommandBuffer(state.WorldUnmanaged).AsParallelWriter()
-        }.ScheduleParallel(state.Dependency);
+        };
+        var retirements = trips.CalculateChunkCountWithoutFiltering() <= 2
+            ? retire.Schedule(trips, dependency) : retire.ScheduleParallel(trips, dependency);
+        state.Dependency = Unity.Jobs.JobHandle.CombineDependencies(departures, retirements);
     }
 
     [BurstCompile, WithAny(typeof(Car), typeof(VehicleRequester))]
     partial struct Retire : IJobEntity
     {
+        public ComponentTypeSet Driving;
         public EntityCommandBuffer.ParallelWriter Commands;
         [ReadOnly] public BlobAssetReference<RoadGraph> Graph;
         [ReadOnly] public ComponentLookup<VehicleRequester> Riders;
@@ -295,17 +356,28 @@ public partial struct VehicleRetirementSystem : ISystem
                     VehiclePose.Sample(ref Graph.Value, trip.DestinationLane, lane.Length * 0.5f, out var pos, out var rot);
                     pos += math.mul(rot, new float3(CurbParking.Offset, 0, 0));
                     Commands.SetComponent(key, entity, LocalTransform.FromPositionRotationScale(pos, rot, transform.Scale));
-                    Commands.RemoveComponent<Car>(key, entity);
-                    Commands.RemoveComponent<VehicleTrip>(key, entity);
-                    Commands.RemoveComponent<VehicleState>(key, entity);
-                    Commands.RemoveComponent<VehicleRequester>(key, entity);
-                    Commands.RemoveComponent<RouteLane>(key, entity);
+                    // One archetype transition removes all driving data, including the route allocation.
+                    Commands.RemoveComponent(key, entity, Driving);
                     Commands.AddComponent(key, entity, new ParkedVehicle { Bay = rider.Bay, Remaining = 8 });
                     return;
                 }
                 Commands.SetComponent(key, rider.Bay, default(ParkingBay));
             }
+            if (Riders.HasComponent(entity)) Commands.RemoveComponent<VehicleRequester>(key, entity);
             Commands.DestroyEntity(key, entity);
+        }
+    }
+
+    [BurstCompile, WithNone(typeof(VehicleTrip))]
+    partial struct Cancel : IJobEntity
+    {
+        [ReadOnly] public ComponentLookup<ParkingBay> Bays;
+        public EntityCommandBuffer.ParallelWriter Commands;
+
+        void Execute(Entity entity, [ChunkIndexInQuery] int key, in VehicleRequester rider)
+        {
+            if (Bays.HasComponent(rider.Bay)) Commands.SetComponent(key, rider.Bay, default(ParkingBay));
+            Commands.RemoveComponent<VehicleRequester>(key, entity);
         }
     }
 
@@ -313,18 +385,21 @@ public partial struct VehicleRetirementSystem : ISystem
     partial struct Depart : IJobEntity
     {
         [ReadOnly] public ComponentLookup<ParkingBay> Bays;
+        [ReadOnly] public ComponentLookup<LocalTransform> Poses;
         public EntityCommandBuffer.ParallelWriter Commands;
         public float Delta;
 
         void Execute(Entity entity, [ChunkIndexInQuery] int key, ref ParkedVehicle parked)
         {
+            bool present = Poses.HasComponent(entity);
             if (Bays.HasComponent(parked.Bay))
             {
                 parked.Remaining -= Delta;
-                if (parked.Remaining > 0f) return;
+                if (present && parked.Remaining > 0f) return;
                 Commands.SetComponent(key, parked.Bay, default(ParkingBay));
             }
-            Commands.DestroyEntity(key, entity);
+            Commands.RemoveComponent<ParkedVehicle>(key, entity);
+            if (present) Commands.DestroyEntity(key, entity);
         }
     }
 }

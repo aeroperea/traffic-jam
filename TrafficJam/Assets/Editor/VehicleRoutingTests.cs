@@ -8,14 +8,14 @@ public class VehicleRoutingTests
 {
     // From 0, lane 3 reaches 5 in fewer hops and metres, but takes longer.
     // Lanes 2 and 1 tie even though 2 appears first. Lane 4 cycles back to 0.
-    static BlobAssetReference<RoadGraph> CreateGraph()
+    static BlobAssetReference<RoadGraph> CreateGraph(int startRoad = 0)
     {
         using var builder = new BlobBuilder(Allocator.Temp);
         ref var graph = ref builder.ConstructRoot<RoadGraph>();
         builder.Construct(ref graph.Roads,
             new RoadTile { SpeedLimitKph = 72 }, new RoadTile { SpeedLimitKph = 9 });
         builder.Construct(ref graph.Lanes,
-            new RoadLane { Length = 20, FirstSuccessor = 0, SuccessorCount = 3 },
+            new RoadLane { Length = 20, FirstSuccessor = 0, SuccessorCount = 3, RoadIndex = startRoad },
             new RoadLane { Length = 20, FirstSuccessor = 3, SuccessorCount = 1 },
             new RoadLane { Length = 20, FirstSuccessor = 4, SuccessorCount = 1 },
             new RoadLane { Length = 10, FirstSuccessor = 5, SuccessorCount = 1, RoadIndex = 1 },
@@ -134,6 +134,24 @@ public class VehicleRoutingTests
     }
 
     [Test]
+    public void InvalidOriginCannotEnterTrafficEvenForASingleLaneTrip()
+    {
+        using var graph = CreateGraph(-1);
+        using var world = new World("Invalid origin");
+        var em = world.EntityManager;
+        var route = em.AddBuffer<RouteLane>(em.CreateEntity());
+        route.Add(new RouteLane { LaneId = 99 });
+        var search = new VehicleRouteSearch(graph);
+        try
+        {
+            Assert.IsFalse(search.TryFind(0, 0, route));
+            Assert.IsFalse(search.TryFind(0, 5, route));
+            Assert.AreEqual(0, route.Length);
+        }
+        finally { search.Dispose(); }
+    }
+
+    [Test]
     public void ParallelRoutingConsumesOnlyEnabledRequestsAcrossChunks()
     {
         using var graph = CreateGraph();
@@ -162,6 +180,100 @@ public class VehicleRoutingTests
             Assert.AreEqual(i % 3 == 0 ? 4 : 0, em.GetBuffer<RouteLane>(cars[i], true).Length);
             Assert.IsFalse(em.IsComponentEnabled<NeedsVehicleRoute>(cars[i]));
         }
+    }
+
+    [Test]
+    public void DepartureBatchUsesIndependentRoutesAndKeepsLoopRequestsDistinct()
+    {
+        using var graph = CreateLoopGraph();
+        using var world = new World("Batched requests");
+        var em = world.EntityManager;
+        var system = world.CreateSystem<VehicleRoutingSystem>();
+        em.SetComponentData(em.CreateEntity(typeof(RoadNetwork)), new RoadNetwork { Graph = graph });
+        var archetype = em.CreateArchetype(typeof(VehicleTrip), typeof(VehicleState),
+            typeof(NeedsVehicleRoute), typeof(RouteLane));
+        using var cars = em.CreateEntity(archetype, 6, Allocator.Temp);
+        for (int i = 0; i < cars.Length; ++i)
+        {
+            em.SetComponentData(cars[i], new VehicleTrip
+            {
+                StartLane = i < 4 ? 0 : 1, DestinationLane = 7, ViaLoop = (byte)(i < 2 ? 0 : 1)
+            });
+            em.GetBuffer<RouteLane>(cars[i]).Add(new RouteLane { LaneId = 99 });
+        }
+        system.Update(world.Unmanaged);
+        em.CompleteAllTrackedJobs();
+        for (int i = 0; i < cars.Length; ++i)
+        {
+            Assert.AreEqual(i < 4 ? TripStatus.Driving : TripStatus.Unreachable,
+                em.GetComponentData<VehicleTrip>(cars[i]).Status);
+            Assert.AreEqual(i < 2 ? 8 : i < 4 ? 20 : 0, em.GetBuffer<RouteLane>(cars[i]).Length);
+        }
+        em.GetBuffer<RouteLane>(cars[2]).Clear();
+        Assert.AreEqual(20, em.GetBuffer<RouteLane>(cars[3]).Length);
+    }
+
+    static BlobAssetReference<RoadGraph> Chain(bool disconnect = false, bool relocate = false)
+    {
+        using var builder = new BlobBuilder(Allocator.Temp);
+        ref var graph = ref builder.ConstructRoot<RoadGraph>();
+        var tile = new RoadTile { SpeedLimitKph = 36 };
+        var moved = tile;
+        if (relocate) moved.Center.x = 100;
+        builder.Construct(ref graph.Roads, tile, moved);
+        builder.Construct(ref graph.Lanes,
+            new RoadLane { Length = 20, FirstSuccessor = 0, SuccessorCount = 1 },
+            new RoadLane { Length = 20, FirstSuccessor = 1, SuccessorCount = 1, RoadIndex = 1 },
+            new RoadLane { Length = 20, FirstSuccessor = 2, SuccessorCount = 1 },
+            new RoadLane { Length = 20 },
+            new RoadLane { Length = 20, FirstSuccessor = 3, SuccessorCount = 1 });
+        builder.Construct(ref graph.Successors, 1, disconnect ? 4 : 2, 3, 4);
+        return builder.CreateBlobAssetReference<RoadGraph>(Allocator.Persistent);
+    }
+
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    public void GraphSwapChecksRemainingEdgesAndGeometryOnly(bool disconnect, bool relocate)
+    {
+        using var graph = Chain();
+        using var replacement = Chain(disconnect, relocate);
+        using var world = new World("Replace road graph");
+        var em = world.EntityManager;
+        var system = world.CreateSystem<VehicleRoutingSystem>();
+        var network = em.CreateEntity(typeof(RoadNetwork));
+        var archetype = em.CreateArchetype(typeof(VehicleTrip), typeof(VehicleState),
+            typeof(NeedsVehicleRoute), typeof(RouteLane));
+        using var cars = em.CreateEntity(archetype, 3, Allocator.Temp);
+        foreach (var car in cars)
+            em.SetComponentData(car, new VehicleTrip { DestinationLane = 3 });
+        em.SetComponentEnabled<NeedsVehicleRoute>(cars[2], false);
+        system.Update(world.Unmanaged); // No graph yet, defer the requests.
+        em.CompleteAllTrackedJobs();
+        Assert.IsTrue(em.IsComponentEnabled<NeedsVehicleRoute>(cars[0]));
+        em.SetComponentData(network, new RoadNetwork { Graph = graph });
+        system.Update(world.Unmanaged);
+        em.CompleteAllTrackedJobs();
+        Assert.AreEqual(4, em.GetBuffer<RouteLane>(cars[0]).Length);
+        em.SetComponentData(cars[0], new VehicleState { Speed = 5 });
+        em.SetComponentData(cars[1], new VehicleState { LaneId = 2, RouteIndex = 2, Speed = 5 });
+        em.SetComponentData(network, new RoadNetwork { Graph = replacement });
+        system.Update(world.Unmanaged); // No enabled requests on this tick.
+        em.CompleteAllTrackedJobs();
+        bool invalid = disconnect || relocate;
+        Assert.AreEqual(invalid ? TripStatus.Unreachable : TripStatus.Driving,
+            em.GetComponentData<VehicleTrip>(cars[0]).Status);
+        Assert.AreEqual(invalid ? 0f : 5f, em.GetComponentData<VehicleState>(cars[0]).Speed);
+        Assert.AreEqual(TripStatus.Driving, em.GetComponentData<VehicleTrip>(cars[1]).Status);
+        Assert.AreEqual(TripStatus.Pending, em.GetComponentData<VehicleTrip>(cars[2]).Status);
+
+        // Re-enable after the idle tick. The self-loop cannot reach lane 3.
+        em.SetComponentData(cars[2], new VehicleTrip { StartLane = 4, DestinationLane = 3 });
+        em.SetComponentEnabled<NeedsVehicleRoute>(cars[2], true);
+        system.Update(world.Unmanaged);
+        em.CompleteAllTrackedJobs();
+        Assert.AreEqual(TripStatus.Unreachable, em.GetComponentData<VehicleTrip>(cars[2]).Status);
+        Assert.AreEqual(0, em.GetBuffer<RouteLane>(cars[2]).Length);
     }
 }
 #endif

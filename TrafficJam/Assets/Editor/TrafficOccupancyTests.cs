@@ -11,8 +11,12 @@ public class TrafficOccupancyTests
         using var builder = new BlobBuilder(Allocator.Temp);
         ref var graph = ref builder.ConstructRoot<RoadGraph>();
         builder.Construct(ref graph.Roads, new RoadTile { SpeedLimitKph = 36 });
-        builder.Construct(ref graph.Lanes, new RoadLane { Length = 320, SuccessorCount = 1 },
-            new RoadLane { Length = 20 }, new RoadLane { Length = 320 });
+        // A lane ID above 16 bits must not alias lane zero, even in the same distance bin.
+        const int distantLane = 65536;
+        var lanes = builder.Allocate(ref graph.Lanes, distantLane + 1);
+        lanes[0] = new RoadLane { Length = 320, SuccessorCount = 1 };
+        lanes[1] = new RoadLane { Length = 20, SpeedLimitKph = 18 };
+        lanes[distantLane] = new RoadLane { Length = 320 };
         builder.Construct(ref graph.Successors, 1);
         using var blob = builder.CreateBlobAssetReference<RoadGraph>(Allocator.Persistent);
         using var world = new World("Lane occupancy");
@@ -43,12 +47,14 @@ public class TrafficOccupancyTests
         var truck = Car(2, 12, 44, 0, 1);
         var seam = Car(3, 4, 314, 0, 1);
         var last = Car(4, 12, 8, 1);
-        Car(5, 4, 32, 2); // An unrelated lane cannot constrain either follower.
+        Car(5, 4, 32, distantLane); // An unrelated lane cannot constrain either follower.
         traffic.Update(world.Unmanaged);
         Assert.AreEqual(3.5f, em.GetComponentData<VehicleMotionLimit>(near).MaxAdvance);
         Assert.AreEqual(3.5f, em.GetComponentData<VehicleMotionLimit>(seam).MaxAdvance);
         Assert.AreEqual(259.5f, em.GetComponentData<VehicleMotionLimit>(truck).MaxAdvance);
+        Assert.AreEqual(10f, em.GetComponentData<VehicleMotionLimit>(truck).TargetSpeed, 0.001f);
         Assert.IsTrue(float.IsPositiveInfinity(em.GetComponentData<VehicleMotionLimit>(last).MaxAdvance));
+        Assert.AreEqual(5f, em.GetComponentData<VehicleMotionLimit>(last).TargetSpeed, 0.001f);
     }
 }
 #endif

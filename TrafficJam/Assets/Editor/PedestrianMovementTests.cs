@@ -198,6 +198,38 @@ public class PedestrianMovementTests
         AssertSnapshot(first, false, false);
     }
 
+    [TestCase(256)]
+    [TestCase(768)]
+    public void DenseProposalsKeepDistinctCursorsAcrossChunksAndArchetypes(int padding)
+    {
+        Assert.AreEqual(20, Unity.Collections.LowLevel.Unsafe.UnsafeUtility.SizeOf<PedestrianState>());
+        var first = Walker(0);
+        for (int i = 0; i < padding; ++i) Walker(-1);
+        var last = Walker(2);
+        var routed = Walker(3, 2f, true);
+        em.AddBuffer<WalkStep>(routed).Add(new WalkStep { Segment = 3, EndDistance = 6f });
+        Move(0.25f);
+        AssertWalker(first, 0, 0.5f, false);
+        AssertWalker(last, 2, 0.5f, false);
+        AssertWalker(routed, 3, 2.5f, true);
+        Assert.AreEqual(-1f, math.forward(em.GetComponentData<LocalTransform>(last).Rotation).z, 0.0001f);
+    }
+
+    [TestCase(float.NaN)]
+    [TestCase(8f)]
+    [TestCase(0.5f)]
+    public void InvalidRouteEndCannotTeleportOrReportArrival(float end)
+    {
+        var walker = Walker(0, 1f);
+        em.AddBuffer<WalkStep>(walker).Add(new WalkStep { Segment = 0, EndDistance = end });
+        Move(0.25f);
+        var state = em.GetComponentData<PedestrianState>(walker);
+        Assert.AreEqual(-1, state.Node);
+        Assert.IsFalse(state.Arrived);
+        Assert.IsFalse(state.Crossing);
+        Assert.IsTrue(math.all(math.isfinite(em.GetComponentData<LocalTransform>(walker).Position)));
+    }
+
     [Test]
     public void InvalidNodesAndMissingTransformsCannotHoldASignal()
     {

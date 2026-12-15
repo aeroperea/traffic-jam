@@ -9,19 +9,28 @@ using Unity.Transforms;
 [UpdateInGroup(typeof(VehicleMovementGroup))]
 public partial struct KinematicMovementSystem : ISystem
 {
+    EntityQuery cars;
+
     [BurstCompile]
-    public void OnCreate(ref SystemState state) => state.RequireForUpdate<TrafficSettings>();
+    public void OnCreate(ref SystemState state)
+    {
+        state.RequireForUpdate<TrafficSettings>();
+        cars = SystemAPI.QueryBuilder().WithAll<VehicleState, VehicleMotionLimit>().WithAllRW<VehicleMotion>().Build();
+        state.RequireForUpdate(cars);
+    }
 
     [BurstCompile]
     public void OnUpdate(ref SystemState state)
     {
         var settings = SystemAPI.GetSingleton<TrafficSettings>();
-        state.Dependency = new ProposeJob
+        var propose = new ProposeJob
         {
             Delta = SystemAPI.Time.DeltaTime,
             Acceleration = settings.Acceleration,
             Braking = settings.Braking
-        }.ScheduleParallel(state.Dependency);
+        };
+        state.Dependency = cars.CalculateChunkCountWithoutFiltering() <= 2
+            ? propose.Schedule(cars, state.Dependency) : propose.ScheduleParallel(cars, state.Dependency);
     }
 
     [BurstCompile]
@@ -59,17 +68,27 @@ public partial struct KinematicMovementSystem : ISystem
 [UpdateAfter(typeof(VehicleMovementGroup))]
 public partial struct VehicleProgressSystem : ISystem
 {
+    EntityQuery cars;
+
     [BurstCompile]
-    public void OnCreate(ref SystemState state) => state.RequireForUpdate<RoadNetwork>();
+    public void OnCreate(ref SystemState state)
+    {
+        state.RequireForUpdate<RoadNetwork>();
+        cars = SystemAPI.QueryBuilder().WithAll<RouteLane, VehicleMotionLimit>()
+            .WithAllRW<VehicleState, VehicleTrip>().WithAllRW<LocalTransform, VehicleMotion>().Build();
+        state.RequireForUpdate(cars);
+    }
 
     [BurstCompile]
     public void OnUpdate(ref SystemState state)
     {
-        state.Dependency = new ProgressJob
+        var progress = new ProgressJob
         {
             Graph = SystemAPI.GetSingleton<RoadNetwork>().Graph,
             Delta = SystemAPI.Time.DeltaTime
-        }.ScheduleParallel(state.Dependency);
+        };
+        state.Dependency = cars.CalculateChunkCountWithoutFiltering() <= 2
+            ? progress.Schedule(cars, state.Dependency) : progress.ScheduleParallel(cars, state.Dependency);
     }
 
     [BurstCompile]
@@ -84,6 +103,23 @@ public partial struct VehicleProgressSystem : ISystem
             var proposal = motion;
             motion = default; // Never replay stale motion if the provider is disabled.
             if (trip.Status != TripStatus.Driving) return;
+            if (!Graph.IsCreated)
+            {
+                trip.Status = TripStatus.Unreachable;
+                vehicle.Speed = 0f;
+                return;
+            }
+            // A stopped queue needs no native buffer view or pose sampling. Still
+            // validate its cursor so invalid trips can never hold a lane forever.
+            if (!(proposal.Advance > 0f) || !(limit.MaxAdvance > 0f))
+            {
+                if ((uint)vehicle.RouteIndex >= (uint)route.Length ||
+                    (uint)vehicle.LaneId >= (uint)Graph.Value.Lanes.Length ||
+                    route[vehicle.RouteIndex].LaneId != vehicle.LaneId)
+                    trip.Status = TripStatus.Unreachable;
+                vehicle.Speed = 0f;
+                return;
+            }
             Commit(ref Graph.Value, route.AsNativeArray(), ref vehicle, ref trip, ref transform,
                 proposal, limit.MaxAdvance, Delta);
         }
@@ -102,7 +138,7 @@ public partial struct VehicleProgressSystem : ISystem
             return;
         }
 
-        if (!(maxAdvance > 0f) || !(proposal.Advance > 0f) ||
+        if (!(dt > 0f) || !math.isfinite(dt) || !(maxAdvance > 0f) || !(proposal.Advance > 0f) ||
             !math.isfinite(proposal.Advance) || !math.isfinite(proposal.Speed))
         {
             vehicle.Speed = 0f;
@@ -115,7 +151,8 @@ public partial struct VehicleProgressSystem : ISystem
         while (true)
         {
             var lane = graph.Lanes[vehicle.LaneId];
-            float speedLimit = graph.Roads[lane.RoadIndex].SpeedLimitKph / 3.6f;
+            float speedLimit = lane.SpeedLimitKph != 0
+                ? lane.SpeedLimitKph / 3.6f : graph.Roads[lane.RoadIndex].SpeedLimitKph / 3.6f;
             vehicle.Speed = math.min(vehicle.Speed, speedLimit);
             // Account for a lower speed limit partway through a long step.
             if (remaining > speedLimit * dt)
@@ -164,6 +201,8 @@ public partial struct VehicleProgressSystem : ISystem
 
     static bool IsSuccessor(ref RoadGraph graph, RoadLane lane, int next)
     {
+        if ((uint)next >= (uint)graph.Lanes.Length || lane.FirstSuccessor < 0 ||
+            lane.FirstSuccessor > graph.Successors.Length - lane.SuccessorCount) return false;
         for (int i = 0; i < lane.SuccessorCount; ++i)
             if (graph.Successors[lane.FirstSuccessor + i] == next)
                 return true;
@@ -179,6 +218,27 @@ public static class VehiclePose
         var lane = graph.Lanes[laneId];
         int first = lane.FirstSample;
         int last = first + lane.SampleCount - 1;
+        if (lane.Axis != RoadAxis.None || lane.SampleCount == 2)
+        {
+            var start = graph.Samples[first].Position;
+            var end = graph.Samples[last].Position;
+            float offset = graph.Samples[first].Distance;
+            float length = graph.Samples[last].Distance - offset;
+            position = math.lerp(start, end, length > 0f ? math.saturate((distance - offset) / length) : 0f);
+            // Non-baked providers can supply arbitrary two-point lanes. Classify them
+            // here and keep the full 3D orientation for slopes and diagonal roads.
+            var axis = lane.Axis != RoadAxis.None ? lane.Axis : AxisOf(end - start);
+            const float halfRoot = 0.7071067811865475f;
+            rotation = axis switch
+            {
+                RoadAxis.North => quaternion.identity,
+                RoadAxis.South => new quaternion(0f, 1f, 0f, 0f),
+                RoadAxis.East => new quaternion(0f, halfRoot, 0f, halfRoot),
+                RoadAxis.West => new quaternion(0f, -halfRoot, 0f, halfRoot),
+                _ => quaternion.LookRotationSafe(end - start, math.up())
+            };
+            return;
+        }
         int lo = first, hi = last;
         while (hi - lo > 1)
         {
@@ -201,5 +261,13 @@ public static class VehiclePose
         if (lo == first) before = 2f * chord - after;
         if (hi == last) after = 2f * chord - before;
         rotation = quaternion.LookRotationSafe(chord + math.lerp(before, after, t), math.up());
+    }
+
+    public static RoadAxis AxisOf(float3 direction)
+    {
+        if (direction.y != 0f) return RoadAxis.None;
+        if (direction.x == 0f && direction.z != 0f) return direction.z > 0f ? RoadAxis.North : RoadAxis.South;
+        if (direction.z == 0f && direction.x != 0f) return direction.x > 0f ? RoadAxis.East : RoadAxis.West;
+        return RoadAxis.None;
     }
 }

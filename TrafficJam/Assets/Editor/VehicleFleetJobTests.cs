@@ -9,6 +9,26 @@ using Unity.Transforms;
 public class VehicleFleetJobTests
 {
     [Test]
+    public void ShortRoutesAndSharedWalksStayWithinChunkBudgets()
+    {
+        var route = TypeManager.GetTypeInfo(TypeManager.GetTypeIndex<RouteLane>());
+        int laneChange = TypeManager.GetTypeInfo(TypeManager.GetTypeIndex<VehicleLaneChange>()).SizeInChunk;
+        int steps = TypeManager.GetTypeInfo(TypeManager.GetTypeIndex<WalkStep>()).SizeInChunk;
+        int passenger = TypeManager.GetTypeInfo(TypeManager.GetTypeIndex<WalkPassenger>()).SizeInChunk;
+        int owner = Unity.Collections.LowLevel.Unsafe.UnsafeUtility.SizeOf<Entity>();
+        Assert.AreEqual(4, route.BufferCapacity);
+        Assert.AreEqual(sizeof(int), route.ElementSize);
+        // Previously every vehicle reserved six slots plus a lane change, and
+        // every booked pedestrian held an owner and a private step buffer.
+        int previousRoute = route.SizeInChunk + (6 - route.BufferCapacity) * route.ElementSize + laneChange;
+        Assert.GreaterOrEqual(previousRoute - route.SizeInChunk, 16);
+        Assert.GreaterOrEqual(owner + steps - passenger, 48);
+        UnityEngine.Debug.Log($"TRAFFIC LAYOUT in-chunk bytes per single-lane car for route and lane change " +
+            $"{previousRoute} -> {route.SizeInChunk}, per cached walker for booking and path " +
+            $"{owner + steps} -> {passenger}. Excludes external buffers and chunk alignment.");
+    }
+
+    [Test]
     public void ParallelFleetHonorsGapsAndConsumesMotionOnce()
     {
         const int laneCount = 128, perLane = 32;

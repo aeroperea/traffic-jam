@@ -9,11 +9,8 @@ using Unity.Transforms;
 
 public class WalkingTripTests
 {
-    [Test]
-    public void CachedDoorServesOlderRequestBeforeNewerOneAndRejectsMissingRoute()
+    static BlobAssetReference<WalkRoutes> DoorRoutes(BlobAssetReference<PedestrianGraph> paths)
     {
-        Assert.AreEqual(8, Unity.Collections.LowLevel.Unsafe.UnsafeUtility.SizeOf<WalkRequest>());
-        using var paths = Bake();
         var start = new float3(-8.4f, 0, 13);
         var end = new float3(8.4f, 0, 13);
         var places = new List<PlaceAccess>
@@ -21,7 +18,73 @@ public class WalkingTripTests
             new PlaceAccess { Door = start, Curb = start, Curbside = true, WalkMask = 2 },
             new PlaceAccess { Door = end, Curb = end, Curbside = true }
         };
-        using var routes = ResidentGraphBuilder.BakeWalks(paths, places, Allocator.Persistent);
+        return ResidentGraphBuilder.BakeWalks(paths, places, Allocator.Persistent);
+    }
+
+    [TestCase("complete")]
+    [TestCase("remove")]
+    [TestCase("replace")]
+    public void CachedWalkUsesSharedStepsAndRejectsLostOrReplacedTable(string operation)
+    {
+        using var paths = Bake();
+        using var replacement = DoorRoutes(paths);
+        using var world = new World("Shared walk");
+        var em = world.EntityManager;
+        var playback = world.GetOrCreateSystemManaged<EndFixedStepSimulationEntityCommandBufferSystem>();
+        var movement = world.CreateSystem<PedestrianMovementSystem>();
+        var service = world.CreateSystem<WalkServiceSystem>();
+        var model = em.CreateEntity(typeof(Prefab), typeof(LocalTransform));
+        var network = em.CreateEntity(typeof(PedestrianNetwork), typeof(WalkRouteCache));
+        em.SetComponentData(network, new PedestrianNetwork { Graph = paths, Prefab = model, Speed = 2f });
+        var signal = em.CreateEntity(typeof(JunctionSignal));
+        var traveller = em.CreateEntity(typeof(WalkRequest));
+        ushort key = PlaceAccess.WalkKey(0, 1);
+        em.SetComponentData(traveller, new WalkRequest { Status = WalkStatus.Pending, RouteKey = key });
+        using var active = em.CreateEntityQuery(ComponentType.ReadOnly<WalkPassenger>());
+        void Tick()
+        {
+            world.SetTime(new TimeData(world.Time.ElapsedTime + 0.2, 0.2f));
+            movement.Update(world.Unmanaged);
+            service.Update(world.Unmanaged);
+            playback.Update();
+        }
+        using (var routes = DoorRoutes(paths))
+        {
+            em.SetComponentData(network, new WalkRouteCache { Routes = routes });
+            Tick();
+            var walker = active.GetSingletonEntity();
+            Assert.IsFalse(em.HasBuffer<WalkStep>(walker));
+            Assert.AreEqual(key, em.GetComponentData<WalkPassenger>(walker).RouteKey);
+            for (int i = 0; i < 15; ++i) Tick();
+            var waiting = em.GetComponentData<PedestrianState>(walker);
+            Assert.AreEqual(0, paths.Value.Segments[waiting.Node].RoadIndex);
+            Assert.AreEqual(0f, waiting.Distance);
+            Assert.IsFalse(waiting.Crossing);
+            if (operation == "complete")
+            {
+                em.SetComponentData(signal, new JunctionSignal { Phase = SignalPhase.Walk, Remaining = 10f });
+                Tick();
+                Assert.IsTrue(em.GetComponentData<PedestrianState>(walker).Crossing);
+                for (int i = 0; i < 80 && !active.IsEmptyIgnoreFilter; ++i) Tick();
+                Assert.AreEqual(WalkStatus.Arrived, em.GetComponentData<WalkRequest>(traveller).Status);
+                Assert.IsTrue(active.IsEmptyIgnoreFilter);
+                return;
+            }
+            if (operation == "remove") em.RemoveComponent<WalkRouteCache>(network);
+            else em.SetComponentData(network, new WalkRouteCache { Routes = replacement });
+        }
+        // The old allocation is already gone when the next movement job runs.
+        Tick();
+        Assert.AreEqual(WalkStatus.Failed, em.GetComponentData<WalkRequest>(traveller).Status);
+        Assert.IsTrue(active.IsEmptyIgnoreFilter);
+    }
+
+    [Test]
+    public void CachedDoorServesOlderRequestBeforeNewerOneAndRejectsMissingRoute()
+    {
+        Assert.AreEqual(8, Unity.Collections.LowLevel.Unsafe.UnsafeUtility.SizeOf<WalkRequest>());
+        using var paths = Bake();
+        using var routes = DoorRoutes(paths);
         using var world = new World("Door queues");
         var em = world.EntityManager;
         var playback = world.GetOrCreateSystemManaged<EndFixedStepSimulationEntityCommandBufferSystem>();
@@ -30,8 +93,9 @@ public class WalkingTripTests
         var network = em.CreateEntity(typeof(PedestrianNetwork), typeof(WalkRouteCache));
         em.SetComponentData(network, new PedestrianNetwork { Graph = paths, Prefab = model, Speed = 2f });
         em.SetComponentData(network, new WalkRouteCache { Routes = routes });
-        var first = em.CreateEntity(typeof(WalkRequest));
-        var second = em.CreateEntity(typeof(WalkRequest));
+        using var queue = em.CreateEntity(em.CreateArchetype(typeof(WalkRequest)), 513, Allocator.Temp);
+        var first = queue[0];
+        var second = queue[queue.Length - 1];
         var old = first.Index < second.Index ? second : first;
         var recent = old == first ? second : first;
         var invalid = em.CreateEntity(typeof(WalkRequest));
@@ -41,20 +105,67 @@ public class WalkingTripTests
         var blocker = em.CreateEntity(typeof(PedestrianState), typeof(LocalTransform));
         var point = routes.Value.Origins[0];
         em.SetComponentData(blocker, LocalTransform.FromPosition(new float3(point.x, 1, point.y)));
-        void Tick(double t)
+        void Tick(float seconds = 0.2f)
         {
-            world.SetTime(new TimeData(t, 0.2f));
+            world.SetTime(new TimeData(world.Time.ElapsedTime + seconds, seconds));
             service.Update(world.Unmanaged);
             playback.Update();
         }
-        Tick(0.2);
+        Tick();
         Assert.AreEqual(WalkStatus.Queued, em.GetComponentData<WalkRequest>(old).Status);
         Assert.AreEqual(WalkStatus.Failed, em.GetComponentData<WalkRequest>(invalid).Status);
         em.DestroyEntity(blocker);
         em.SetComponentData(recent, request);
-        Tick(0.4);
+        Tick();
         Assert.AreEqual(WalkStatus.Walking, em.GetComponentData<WalkRequest>(old).Status);
         Assert.AreEqual(WalkStatus.Queued, em.GetComponentData<WalkRequest>(recent).Status);
+        // The older request's visible walker blocks the same doorway.
+        // No request data changes until the waiting traveller can spawn.
+        using var active = em.CreateEntityQuery(ComponentType.ReadOnly<WalkPassenger>());
+        Tick();
+        Assert.AreEqual(1, active.CalculateEntityCount());
+        em.DestroyEntity(active);
+        Tick();
+        Assert.AreEqual(WalkStatus.Walking, em.GetComponentData<WalkRequest>(recent).Status);
+        Assert.AreEqual(1, active.CalculateEntityCount());
+        em.DestroyEntity(active);
+        Tick();
+        Tick();
+        // Write between dispatches after both chunks have gone idle. Equal
+        // wait times must resolve by entity index across all chunk rows.
+        em.SetComponentData(first, request);
+        em.SetComponentData(second, request);
+        Tick(0.04f);
+        Assert.AreEqual(WalkStatus.Pending, em.GetComponentData<WalkRequest>(first).Status);
+        Tick();
+        Assert.AreEqual(WalkStatus.Walking, em.GetComponentData<WalkRequest>(recent).Status);
+        Assert.AreEqual(WalkStatus.Queued, em.GetComponentData<WalkRequest>(old).Status);
+        em.DestroyEntity(network);
+        Tick();
+        Assert.AreEqual(WalkStatus.Failed, em.GetComponentData<WalkRequest>(old).Status);
+        Assert.AreEqual(WalkStatus.Failed, em.GetComponentData<WalkRequest>(recent).Status);
+        Assert.IsTrue(active.IsEmptyIgnoreFilter);
+    }
+
+    [TestCase(-1f, 5f)]
+    [TestCase(0f, 5f)]
+    [TestCase(5f, 6f)]
+    public void InvalidLengthOrDisconnectedLinkCannotShortCutASidewalk(float length, float start)
+    {
+        using var builder = new BlobBuilder(Allocator.Temp);
+        ref var graph = ref builder.ConstructRoot<PedestrianGraph>();
+        WalkSegment Edge(float from, float to, float meters, int next, int road) => new WalkSegment
+        {
+            Start = new float3(from, 1, 0), End = new float3(to, 1, 0),
+            Length = meters, Next = next, RoadIndex = road
+        };
+        builder.Construct(ref graph.Segments, Edge(0, 5, 5, 1, -1), Edge(start, 10, length, 2, 0),
+            Edge(10, 15, 5, -1, -1));
+        using var paths = builder.CreateBlobAssetReference<PedestrianGraph>(Allocator.Temp);
+        using var route = new NativeList<WalkStep>(Allocator.Temp);
+        Assert.IsFalse(WalkRouting.TryPlan(ref paths.Value, new float3(1, 1, 0), new float3(14, 1, 0),
+            route, out _, out _));
+        Assert.AreEqual(0, route.Length);
     }
 
     // One T junction with three straight arms and no street to the south.
@@ -148,6 +259,52 @@ public class WalkingTripTests
         var b = paths.Value.Segments[route[0].Segment];
         Assert.Greater(math.abs(a.Start.x - b.Start.x), 0.7f);
         Assert.Less(math.dot(a.End - a.Start, b.End - b.Start), 0f);
+    }
+
+    [Test]
+    public void ExternallyDestroyedWalkerClosesItsBookingAndLeavesNoCleanupEntity()
+    {
+        using var paths = Bake();
+        using var world = new World("Cancelled walk");
+        var em = world.EntityManager;
+        var playback = world.GetOrCreateSystemManaged<EndFixedStepSimulationEntityCommandBufferSystem>();
+        var service = world.CreateSystem<WalkServiceSystem>();
+        var network = em.CreateEntity(typeof(PedestrianNetwork));
+        em.SetComponentData(network, new PedestrianNetwork
+        {
+            Graph = paths, Prefab = em.CreateEntity(typeof(Prefab), typeof(LocalTransform)), Speed = 2f
+        });
+        var traveller = em.CreateEntity(typeof(WalkRequest), typeof(WalkEndpoints));
+        em.SetComponentData(traveller, new WalkEndpoints
+        {
+            Start = new float3(-8.4f, 0, 13), End = new float3(8.4f, 0, 13)
+        });
+        em.SetComponentData(traveller, new WalkRequest { Status = WalkStatus.Pending });
+        using var active = em.CreateEntityQuery(ComponentType.ReadOnly<WalkPassenger>());
+        void Tick()
+        {
+            world.SetTime(new TimeData(world.Time.ElapsedTime + 0.1, 0.1f));
+            service.Update(world.Unmanaged);
+            playback.Update();
+        }
+        Tick();
+        var walker = active.GetSingletonEntity();
+        Assert.IsTrue(em.HasBuffer<WalkStep>(walker));
+        Assert.AreEqual(WalkStatus.Walking, em.GetComponentData<WalkRequest>(traveller).Status);
+        em.DestroyEntity(walker);
+        Tick();
+        Assert.AreEqual(WalkStatus.Failed, em.GetComponentData<WalkRequest>(traveller).Status);
+        Assert.IsFalse(em.Exists(walker));
+        Assert.IsTrue(active.IsEmptyIgnoreFilter);
+
+        em.SetComponentData(traveller, new WalkRequest { Status = WalkStatus.Pending });
+        Tick();
+        Assert.AreEqual(WalkStatus.Walking, em.GetComponentData<WalkRequest>(traveller).Status);
+        em.DestroyEntity(active.GetSingletonEntity());
+        em.SetComponentData(traveller, default(WalkRequest));
+        Tick();
+        Assert.AreEqual(WalkStatus.Idle, em.GetComponentData<WalkRequest>(traveller).Status);
+        Assert.IsTrue(active.IsEmptyIgnoreFilter);
     }
 
     [Test]

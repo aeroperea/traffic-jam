@@ -10,8 +10,9 @@ using Unity.Mathematics;
 [UpdateAfter(typeof(VehicleSpawnSystem))]
 public partial struct VehicleRoutingSystem : ISystem
 {
-    EntityQuery requests, vehicles, reconsider, signals;
+    EntityQuery requests, pendingTags, vehicles, reconsider, signals;
     BlobAssetReference<RoadGraph> observedGraph;
+    NativeArray<uint> laneKeys;
     NativeArray<float> delaySeconds;
     float sampleCountdown;
     uint cohort;
@@ -20,6 +21,7 @@ public partial struct VehicleRoutingSystem : ISystem
     public void OnCreate(ref SystemState state)
     {
         state.RequireForUpdate<RoadNetwork>();
+        pendingTags = SystemAPI.QueryBuilder().WithAll<NeedsVehicleRoute>().Build();
         requests = SystemAPI.QueryBuilder()
             .WithAll<VehicleState>()
             .WithAllRW<VehicleTrip, NeedsVehicleRoute>()
@@ -35,33 +37,68 @@ public partial struct VehicleRoutingSystem : ISystem
     [BurstCompile]
     public void OnDestroy(ref SystemState state)
     {
+        if (laneKeys.IsCreated) laneKeys.Dispose(state.Dependency);
         if (delaySeconds.IsCreated) delaySeconds.Dispose(state.Dependency);
+    }
+
+    // Old blobs may have already been released when the replacement arrives.
+    // Retain only a geometry signature to detect lane IDs reassigned elsewhere.
+    void SetGraph(ref SystemState state, BlobAssetReference<RoadGraph> graph)
+    {
+        ref var network = ref graph.Value;
+        int count = network.Lanes.Length;
+        var previous = laneKeys;
+        laneKeys = new NativeArray<uint>(count, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+        bool hasChoices = false;
+        for (int i = 0; i < count; ++i)
+        {
+            var lane = network.Lanes[i];
+            hasChoices |= lane.SuccessorCount > 1;
+            uint key = math.asuint(lane.Length) ^ lane.DirectionKey;
+            if ((uint)lane.RoadIndex < (uint)network.Roads.Length)
+                key = math.hash(new uint4(math.asuint(network.Roads[lane.RoadIndex].Center), key));
+            if (lane.SampleCount > 0 && (uint)lane.FirstSample < (uint)network.Samples.Length)
+                key = math.hash(new uint4(math.asuint(network.Samples[lane.FirstSample].Position), key));
+            laneKeys[i] = key;
+        }
+        if (previous.IsCreated)
+        {
+            var checkedRoutes = new ValidateRoutes
+            {
+                Graph = graph, Previous = previous, Current = laneKeys
+            }.ScheduleParallel(state.Dependency);
+            state.Dependency = previous.Dispose(checkedRoutes);
+        }
+        if (delaySeconds.IsCreated) state.Dependency = delaySeconds.Dispose(state.Dependency);
+        // With no forks there is no alternative path, regardless of congestion.
+        delaySeconds = new NativeArray<float>(hasChoices ? count : 0, Allocator.Persistent);
+        observedGraph = graph;
+        sampleCountdown = 0f;
     }
 
     [BurstCompile]
     public void OnUpdate(ref SystemState state)
     {
         var graph = SystemAPI.GetSingleton<RoadNetwork>().Graph;
-        bool reset = !delaySeconds.IsCreated || graph != observedGraph;
-        if (reset)
+        if (!graph.IsCreated)
         {
-            if (delaySeconds.IsCreated) state.Dependency = delaySeconds.Dispose(state.Dependency);
-            observedGraph = graph;
-            delaySeconds = new NativeArray<float>(graph.IsCreated ? graph.Value.Lanes.Length : 0, Allocator.Persistent);
-            sampleCountdown = 0f;
+            observedGraph = default;
+            return;
         }
+        bool reset = graph != observedGraph;
+        if (reset) SetGraph(ref state, graph);
         sampleCountdown -= SystemAPI.Time.DeltaTime;
         if (sampleCountdown <= 0f && delaySeconds.Length != 0)
         {
             sampleCountdown = 0.25f;
             var allocator = state.WorldUpdateAllocator;
-            var queues = new NativeParallelMultiHashMap<int, byte>(
-                math.max(1, vehicles.CalculateEntityCountWithoutFiltering()), allocator);
+            var queues = new NativeList<int>(delaySeconds.Length, allocator);
+            queues.Resize(delaySeconds.Length, NativeArrayOptions.ClearMemory);
             var grants = new NativeParallelHashSet<uint>(
                 math.max(1, signals.CalculateEntityCountWithoutFiltering() * 3), allocator);
             var protectedTrips = new CaptureGrants { Granted = grants.AsParallelWriter() }
                 .ScheduleParallel(signals, state.Dependency);
-            var observations = new SampleQueues { Queues = queues.AsParallelWriter() }
+            var observations = new SampleQueues { Queues = queues }
                 .ScheduleParallel(vehicles, state.Dependency);
             var forecast = new UpdateDelays { Queues = queues, Delays = delaySeconds, Reset = reset }
                 .Schedule(delaySeconds.Length, 64, observations);
@@ -71,14 +108,16 @@ public partial struct VehicleRoutingSystem : ISystem
             {
                 Graph = graph, Delays = delaySeconds, Granted = grants,
                 Cohort = ++cohort & 3u, Braking = settings.Braking, MinGap = settings.MinGap,
-                Changes = SystemAPI.GetComponentLookup<VehicleLaneChange>(true),
-                Entities = SystemAPI.GetEntityTypeHandle(),
+                Changes = SystemAPI.GetComponentTypeHandle<VehicleLaneChange>(true),
                 Trips = SystemAPI.GetComponentTypeHandle<VehicleTrip>(true),
                 States = SystemAPI.GetComponentTypeHandle<VehicleState>(true),
                 Sizes = SystemAPI.GetComponentTypeHandle<VehicleSize>(true),
                 Routes = SystemAPI.GetBufferTypeHandle<RouteLane>()
             }.ScheduleParallel(reconsider, JobHandle.CombineDependencies(forecast, protectedTrips));
         }
+        // IsEmpty reads enabled bits. If a writer is still running, let the job
+        // filter the chunks asynchronously instead of waiting on the main thread.
+        if (pendingTags.GetDependency().IsCompleted && pendingTags.IsEmpty) return;
         state.Dependency = new PlanRoutes
         {
             Graph = graph, Delays = delaySeconds,
@@ -86,6 +125,44 @@ public partial struct VehicleRoutingSystem : ISystem
             Pending = SystemAPI.GetComponentTypeHandle<NeedsVehicleRoute>(),
             Routes = SystemAPI.GetBufferTypeHandle<RouteLane>()
         }.ScheduleParallel(requests, state.Dependency);
+    }
+
+    [BurstCompile]
+    partial struct ValidateRoutes : IJobEntity
+    {
+        [ReadOnly] public BlobAssetReference<RoadGraph> Graph;
+        [ReadOnly] public NativeArray<uint> Previous, Current;
+
+        void Execute(ref VehicleTrip trip, ref VehicleState car, in DynamicBuffer<RouteLane> route)
+        {
+            if (trip.Status != TripStatus.Driving || Compatible(car, trip.DestinationLane, route)) return;
+            trip.Status = TripStatus.Unreachable;
+            car.Speed = 0f;
+        }
+
+        bool Compatible(in VehicleState car, int destination, in DynamicBuffer<RouteLane> route)
+        {
+            if ((uint)car.RouteIndex >= (uint)route.Length || route[car.RouteIndex].LaneId != car.LaneId ||
+                route[route.Length - 1].LaneId != destination) return false;
+            ref var network = ref Graph.Value;
+            // Completed lane changes can leave lateral steps in the historical prefix.
+            for (int i = car.RouteIndex; i < route.Length; ++i)
+            {
+                int id = route[i].LaneId;
+                if ((uint)id >= (uint)Previous.Length || (uint)id >= (uint)Current.Length ||
+                    Previous[id] != Current[id]) return false;
+                var lane = network.Lanes[id];
+                if (!VehicleRouteSearch.TryTravelTime(ref network, lane, out _)) return false;
+                if (i + 1 == route.Length) break;
+                if (lane.FirstSuccessor < 0 || lane.FirstSuccessor > network.Successors.Length - lane.SuccessorCount)
+                    return false;
+                int next = route[i + 1].LaneId;
+                int j = 0;
+                while (j < lane.SuccessorCount && network.Successors[lane.FirstSuccessor + j] != next) ++j;
+                if (j == lane.SuccessorCount) return false;
+            }
+            return true;
+        }
     }
 
     [BurstCompile]
@@ -105,13 +182,30 @@ public partial struct VehicleRoutingSystem : ISystem
             var indices = new ChunkEntityEnumerator(useEnabledMask, chunkEnabledMask, chunk.Count);
             // Scratch is allocated only for an actual search and reused for this chunk.
             var search = new VehicleRouteSearch(Graph, Delays);
+            int previous = -1;
+            VehicleTrip last = default;
             while (indices.NextEntityIndex(out int i))
             {
                 var trip = trips[i];
                 if (trip.Status == TripStatus.Pending)
                 {
-                    trip.Status = search.TryFind(trip.StartLane, trip.DestinationLane, routes[i], trip.ViaLoop != 0)
-                        ? TripStatus.Driving : TripStatus.Unreachable;
+                    // Identical requests in a departure batch see the same forecast.
+                    // Copy the result into a private buffer so later rerouting is independent.
+                    if (previous >= 0 && trip.StartLane == last.StartLane &&
+                        trip.DestinationLane == last.DestinationLane && trip.ViaLoop == last.ViaLoop)
+                    {
+                        routes[i].CopyFrom(routes[previous]);
+                        trip.Status = last.Status;
+                    }
+                    else
+                    {
+                        bool found = Delays.Length == 0 && trip.ViaLoop == 0
+                            ? search.FollowSinglePath(trip.StartLane, trip.DestinationLane, routes[i])
+                            : search.TryFind(trip.StartLane, trip.DestinationLane, routes[i], trip.ViaLoop != 0);
+                        trip.Status = found ? TripStatus.Driving : TripStatus.Unreachable;
+                        previous = i;
+                        last = trip;
+                    }
                     trips[i] = trip;
                 }
                 chunk.SetComponentEnabled(ref Pending, i, false);
@@ -164,12 +258,48 @@ public struct VehicleRouteSearch : System.IDisposable
         heap.Dispose();
     }
 
+    // On networks without a fork, validate and count the only possible path
+    // before allocating its output. The lane bound terminates unreachable cycles.
+    internal bool FollowSinglePath(int start, int destination, DynamicBuffer<RouteLane> route)
+    {
+        route.Clear();
+        if (!graph.IsCreated) return false;
+        ref var network = ref graph.Value;
+        int size = network.Lanes.Length;
+        if ((uint)start >= (uint)size || (uint)destination >= (uint)size ||
+            !TryTravelTime(ref network, network.Lanes[start], out _)) return false;
+        int length = 1;
+        float elapsed = 0f;
+        for (int id = start; id != destination; ++length)
+        {
+            var lane = network.Lanes[id];
+            if (length >= size || lane.SuccessorCount != 1 ||
+                (uint)lane.FirstSuccessor >= (uint)network.Successors.Length) return false;
+            id = network.Successors[lane.FirstSuccessor];
+            if ((uint)id >= (uint)size || !TryTravelTime(ref network, network.Lanes[id], out float time))
+                return false;
+            elapsed += time;
+        }
+        if (!math.isfinite(elapsed)) return false;
+        route.ResizeUninitialized(length);
+        route[0] = new RouteLane { LaneId = start };
+        for (int i = 1; i < length; ++i)
+        {
+            start = network.Successors[network.Lanes[start].FirstSuccessor];
+            route[i] = new RouteLane { LaneId = start };
+        }
+        return true;
+    }
+
     // The caller supplies its own route buffer. On failure it is always empty.
     public bool TryFind(int start, int destination, DynamicBuffer<RouteLane> route, bool viaLoop = false)
     {
         route.Clear();
-        int size = graph.IsCreated ? graph.Value.Lanes.Length : 0;
-        if ((uint)start >= (uint)size || (uint)destination >= (uint)size)
+        if (!graph.IsCreated) return false;
+        ref var network = ref graph.Value;
+        int size = network.Lanes.Length;
+        if ((uint)start >= (uint)size || (uint)destination >= (uint)size ||
+            !TryTravelTime(ref network, network.Lanes[start], out _))
             return false;
         if (!viaLoop && start == destination)
         {
@@ -179,7 +309,6 @@ public struct VehicleRouteSearch : System.IDisposable
         EnsureScratch(size);
         if (!viaLoop) return AppendShortest(start, destination, route);
 
-        ref var network = ref graph.Value;
         ref var loop = ref network.ClockwiseLoop;
         if (start != network.LoopEntrance || destination != network.LoopExit || start == destination ||
             !ValidLoop(ref network) || !AppendShortest(start, loop[0], route, useTraffic: false)) return false;
@@ -251,11 +380,11 @@ public struct VehicleRouteSearch : System.IDisposable
         return true;
     }
 
-    static bool TryTravelTime(ref RoadGraph network, RoadLane lane, out float seconds)
+    internal static bool TryTravelTime(ref RoadGraph network, RoadLane lane, out float seconds)
     {
         seconds = 0;
         if ((uint)lane.RoadIndex >= (uint)network.Roads.Length) return false;
-        int speed = network.Roads[lane.RoadIndex].SpeedLimitKph;
+        int speed = lane.SpeedLimitKph != 0 ? lane.SpeedLimitKph : network.Roads[lane.RoadIndex].SpeedLimitKph;
         if (speed == 0 || !math.isfinite(lane.Length) || lane.Length <= 0f) return false;
         seconds = lane.Length * 3.6f / speed;
         return math.isfinite(seconds);

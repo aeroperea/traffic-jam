@@ -1,5 +1,7 @@
 using Unity.Burst;
+using Unity.Burst.Intrinsics;
 using Unity.Collections;
+using Unity.Collections.LowLevel.Unsafe;
 using Unity.Entities;
 using Unity.Mathematics;
 using Unity.Transforms;
@@ -10,12 +12,13 @@ using Unity.Transforms;
 [UpdateBefore(typeof(VehicleTrafficSystem))]
 public partial struct PedestrianRequestSystem : ISystem
 {
-    EntityQuery walkers;
+    EntityQuery walkers, signals;
 
     [BurstCompile]
     public void OnCreate(ref SystemState state)
     {
-        state.RequireForUpdate<JunctionSignal>();
+        signals = SystemAPI.QueryBuilder().WithAllRW<JunctionSignal>().Build();
+        state.RequireForUpdate(signals);
         walkers = SystemAPI.QueryBuilder().WithAll<PedestrianState, LocalTransform>().Build();
     }
 
@@ -29,14 +32,18 @@ public partial struct PedestrianRequestSystem : ISystem
         var observed = state.Dependency;
         if (count > 0 && SystemAPI.TryGetSingleton<PedestrianNetwork>(out var network) && network.Graph.IsCreated)
         {
-            observed = new ObserveJob
+            var observe = new ObserveJob
             {
                 Graph = network.Graph, Snapshot = snapshot.AsParallelWriter()
-            }.ScheduleParallel(observed);
+            };
+            observed = count < PedestrianMovementSystem.ParallelThreshold
+                ? observe.Schedule(observed) : observe.ScheduleParallel(observed);
         }
 
         // Publish even when the last walker has despawned or the graph is unloaded.
-        state.Dependency = new PublishJob { Snapshot = snapshot }.ScheduleParallel(observed);
+        var publish = new PublishJob { Snapshot = snapshot };
+        state.Dependency = signals.CalculateChunkCountWithoutFiltering() <= 1
+            ? publish.Schedule(observed) : publish.ScheduleParallel(observed);
     }
 
     [BurstCompile, WithAll(typeof(LocalTransform))]
@@ -75,6 +82,9 @@ public partial struct PedestrianRequestSystem : ISystem
 public partial struct PedestrianMovementSystem : ISystem
 {
     EntityQuery signals, walkers;
+    // A few chunks of walkers fit in one Burst job. Avoid splitting those
+    // across worker threads at every fixed step.
+    internal const int ParallelThreshold = 512;
     const float Spacing = 0.72f; // Two 35 cm capsules with a small separation.
     // Keep a queue off the perpendicular walking track. The furthest bevel
     // and track intersection are within 3.5 m of the curb, plus 1.2 m lookahead.
@@ -82,7 +92,7 @@ public partial struct PedestrianMovementSystem : ISystem
 
     struct Proposal
     {
-        public Entity Owner;
+        public int Owner;
         public PedestrianState Next;
         public float2 Start, End, Ahead;
         public int Curb;
@@ -98,9 +108,9 @@ public partial struct PedestrianMovementSystem : ISystem
     public void OnCreate(ref SystemState state)
     {
         state.RequireForUpdate<PedestrianNetwork>();
-        state.RequireForUpdate<PedestrianState>();
         signals = SystemAPI.QueryBuilder().WithAll<JunctionSignal>().Build();
-        walkers = SystemAPI.QueryBuilder().WithAll<PedestrianState, LocalTransform>().Build();
+        walkers = SystemAPI.QueryBuilder().WithAllRW<PedestrianState, LocalTransform>().Build();
+        state.RequireForUpdate(walkers);
     }
 
     [BurstCompile]
@@ -108,17 +118,34 @@ public partial struct PedestrianMovementSystem : ISystem
     {
         var graph = SystemAPI.GetSingleton<PedestrianNetwork>().Graph;
         if (!graph.IsCreated) return;
+        SystemAPI.TryGetSingletonEntity<WalkRouteCache>(out var owner);
+        var cache = WalkRouteCache.Read(owner, SystemAPI.GetEntityStorageInfoLookup(),
+            SystemAPI.GetComponentTypeHandle<WalkRouteCache>(true), out uint version);
         int count = signals.CalculateEntityCountWithoutFiltering();
-        var open = new NativeParallelHashSet<int>(math.max(1, count), state.WorldUpdateAllocator);
-        var lights = new ReadSignalsJob { Open = open.AsParallelWriter() }.ScheduleParallel(state.Dependency);
-        int capacity = math.max(1, walkers.CalculateEntityCountWithoutFiltering());
-        var grid = new NativeParallelMultiHashMap<int2, Proposal>(capacity, state.WorldUpdateAllocator);
-        var measured = new PreviewJob
+        var allocator = state.WorldUpdateAllocator;
+        var open = new NativeParallelHashSet<int>(math.max(1, count), allocator);
+        var read = new ReadSignalsJob { Open = open.AsParallelWriter() };
+        var lights = count < ParallelThreshold ? read.Schedule(state.Dependency) : read.ScheduleParallel(state.Dependency);
+        // This query has no filters or enableable components. Offsets depend
+        // only on chunk sizes, so reading them needs no wait for component data.
+        var offsets = walkers.CalculateBaseEntityIndexArray(allocator);
+        int capacity = walkers.CalculateEntityCountWithoutFiltering();
+        var steps = CollectionHelper.CreateNativeArray<Proposal>(capacity, allocator, NativeArrayOptions.UninitializedMemory);
+        var grid = new NativeParallelMultiHashMap<int2, int>(capacity, allocator);
+        var preview = new PreviewJob
         {
             Graph = graph, Open = open, Delta = SystemAPI.Time.DeltaTime, Grid = grid.AsParallelWriter(),
-            Routes = SystemAPI.GetBufferLookup<WalkStep>(true)
-        }.ScheduleParallel(lights);
-        state.Dependency = new MoveJob { Graph = graph, Grid = grid }.ScheduleParallel(measured);
+            Cache = cache.Routes, CacheVersion = version, Passengers = SystemAPI.GetComponentTypeHandle<WalkPassenger>(true),
+            Routes = SystemAPI.GetBufferTypeHandle<WalkStep>(true), Offsets = offsets, Steps = steps,
+            Entities = SystemAPI.GetEntityTypeHandle(), States = SystemAPI.GetComponentTypeHandle<PedestrianState>(true)
+        };
+        bool small = capacity < ParallelThreshold;
+        var measured = small ? preview.Schedule(walkers, lights) : preview.ScheduleParallel(walkers, lights);
+        var move = new MoveJob
+        {
+            Graph = graph, Grid = grid, Offsets = offsets, Steps = steps
+        };
+        state.Dependency = small ? move.Schedule(walkers, measured) : move.ScheduleParallel(walkers, measured);
     }
 
     [BurstCompile]
@@ -132,38 +159,115 @@ public partial struct PedestrianMovementSystem : ISystem
         }
     }
 
-    [BurstCompile, WithAll(typeof(LocalTransform))]
-    partial struct PreviewJob : IJobEntity
+    // Exists only within one preview. Both formats share the same validation,
+    // crossing and avoidance logic without copying any of their steps.
+    struct PathView
+    {
+        public DynamicBuffer<WalkStep> Custom;
+        public BlobAssetReference<WalkRoutes> Shared;
+        public int First, Length;
+
+        public WalkStep this[int index] => Shared.IsCreated ? Shared.Value.Steps[First + index] : Custom[index];
+    }
+
+    [BurstCompile]
+    struct PreviewJob : IJobChunk
     {
         [ReadOnly] public BlobAssetReference<PedestrianGraph> Graph;
         [ReadOnly] public NativeParallelHashSet<int> Open;
-        [ReadOnly] public BufferLookup<WalkStep> Routes;
-        public NativeParallelMultiHashMap<int2, Proposal>.ParallelWriter Grid;
+        [ReadOnly] public BufferTypeHandle<WalkStep> Routes;
+        [ReadOnly] public ComponentTypeHandle<WalkPassenger> Passengers;
+        [ReadOnly] public BlobAssetReference<WalkRoutes> Cache;
+        public uint CacheVersion;
+        [ReadOnly] public ComponentTypeHandle<PedestrianState> States;
+        [ReadOnly] public EntityTypeHandle Entities;
+        public NativeParallelMultiHashMap<int2, int>.ParallelWriter Grid;
+        [ReadOnly] public NativeArray<int> Offsets;
+        // Each worker writes only its own chunk's disjoint [offset, offset + count) range.
+        [NativeDisableParallelForRestriction] public NativeArray<Proposal> Steps;
         public float Delta;
 
-        void Execute(Entity entity, in PedestrianState current)
+        public void Execute(in ArchetypeChunk chunk, int unfilteredChunkIndex, bool useEnabledMask, in v128 chunkEnabledMask)
+        {
+            int offset = Offsets[unfilteredChunkIndex];
+            var people = chunk.GetNativeArray(Entities);
+            var states = chunk.GetNativeArray(ref States);
+            var paths = chunk.GetBufferAccessorRO(ref Routes);
+            var passengers = chunk.GetNativeArray(ref Passengers);
+            bool routed = paths.Length > 0 || passengers.Length > 0;
+            var indices = new ChunkEntityEnumerator(useEnabledMask, chunkEnabledMask, chunk.Count);
+            while (indices.NextEntityIndex(out int i))
+            {
+                PathView path = default;
+                if (passengers.Length > 0 && passengers[i].RouteKey != 0)
+                    path = SharedPath(passengers[i]);
+                else if (paths.Length > 0)
+                {
+                    var steps = paths[i];
+                    path = new PathView { Custom = steps, Length = steps.Length };
+                }
+                Preview(people[i], offset + i, states[i], routed, path);
+            }
+        }
+
+        PathView SharedPath(in WalkPassenger passenger)
+        {
+            int slot = passenger.RouteKey - 1;
+            if (CacheVersion != passenger.CacheVersion || !Cache.IsCreated ||
+                (uint)slot >= (uint)Cache.Value.Paths.Length) return default;
+            ref var path = ref Cache.Value.Paths[slot];
+            if (path.First < 0 || path.Count <= 0 || path.First > Cache.Value.Steps.Length - path.Count)
+                return default;
+            return new PathView { Shared = Cache, First = path.First, Length = path.Count };
+        }
+
+        void Preview(Entity entity, int index, in PedestrianState current, bool routed, in PathView path)
         {
             ref var segments = ref Graph.Value.Segments;
-            if ((uint)current.Node >= (uint)segments.Length || !(segments[current.Node].Length > 0f)) return;
+            if ((routed && path.Length == 0) ||
+                (uint)current.Node >= (uint)segments.Length || !WalkRouting.Valid(segments[current.Node]))
+            {
+                var invalid = current;
+                invalid.Node = -1;
+                invalid.Crossing = false;
+                invalid.Arrived = false;
+                Steps[index] = new Proposal { Next = invalid };
+                return;
+            }
             float remaining = current.Speed * Delta;
             if (!math.isfinite(remaining) || remaining < 0f) remaining = 0f;
-            bool routed = Routes.TryGetBuffer(entity, out var path);
-            var step = new Proposal { Owner = entity, Next = current };
-            step.Start = Position(segments[current.Node], current.Distance).xz;
-            if (!current.Crossing) FindCurb(ref step, routed, path);
-            step.End = Advance(ref step.Next, remaining, routed, path);
-            step.Ahead = step.End;
-            // Anticipate intersecting turns before both walkers reach the same corner.
-            if (remaining < 1.2f && !step.Next.Arrived && !step.Start.Equals(step.End))
+            ref var edge = ref segments[current.Node];
+            var step = new Proposal { Owner = entity.Index, Next = current };
+            step.Start = Position(edge, current.Distance).xz;
+            if (!current.Crossing && (edge.RoadIndex >= 0 || edge.Length - current.Distance <= QueueLine))
+                FindCurb(ref step, routed, path);
+            // Most ambient walkers remain on one straight segment for both
+            // the fixed step and the avoidance horizon. No seam traversal needed.
+            if (!routed && current.Crossing == (edge.RoadIndex >= 0) && current.Distance >= 0f &&
+                edge.Length - current.Distance > math.max(remaining, 1.2f))
             {
-                var preview = current;
-                step.Ahead = Advance(ref preview, 1.2f, routed, path);
+                step.Next.Distance += remaining;
+                step.End = Position(edge, step.Next.Distance).xz;
+                step.Ahead = remaining < 1.2f && !step.Start.Equals(step.End)
+                    ? Position(edge, current.Distance + 1.2f).xz : step.End;
             }
-            Grid.Add(Cell(step.Start), step);
+            else
+            {
+                step.End = Advance(ref step.Next, remaining, routed, path);
+                if (step.Next.Node < 0) step.End = step.Start;
+                step.Ahead = step.End;
+                if (remaining < 1.2f && !step.Next.Arrived && !step.Start.Equals(step.End))
+                {
+                    var preview = current;
+                    step.Ahead = Advance(ref preview, 1.2f, routed, path);
+                }
+            }
+            Steps[index] = step;
+            Grid.Add(Cell(step.Start), index);
         }
 
         // An approach can end in one or two short links before the stop.
-        void FindCurb(ref Proposal step, bool routed, in DynamicBuffer<WalkStep> path)
+        void FindCurb(ref Proposal step, bool routed, in PathView path)
         {
             ref var segments = ref Graph.Value.Segments;
             int node = step.Next.Node;
@@ -185,7 +289,7 @@ public partial struct PedestrianMovementSystem : ISystem
             }
         }
 
-        float2 Advance(ref PedestrianState walker, float remaining, bool routed, in DynamicBuffer<WalkStep> path)
+        float2 Advance(ref PedestrianState walker, float remaining, bool routed, in PathView path)
         {
             ref var segments = ref Graph.Value.Segments;
             if (!math.isfinite(walker.Distance)) walker.Distance = 0f;
@@ -196,12 +300,14 @@ public partial struct PedestrianMovementSystem : ISystem
             while (true)
             {
                 segment = segments[walker.Node];
-                if (!(segment.Length > 0f) || !math.isfinite(segment.Length) ||
+                var action = routed && (uint)walker.RouteIndex < (uint)path.Length ? path[walker.RouteIndex] : default;
+                if (!WalkRouting.Valid(segment) ||
                     (routed && ((uint)walker.RouteIndex >= (uint)path.Length ||
-                        path[walker.RouteIndex].Segment != walker.Node)))
+                        action.Segment != walker.Node || !WalkRouting.ValidEnd(segment, action.EndDistance))))
                 {
                     walker.Node = -1;
                     walker.Crossing = false;
+                    walker.Arrived = false;
                     return segment.Start.xz;
                 }
 
@@ -216,8 +322,15 @@ public partial struct PedestrianMovementSystem : ISystem
 
                 // A live rebake may shorten the segment under a walker.
                 walker.Distance = math.clamp(walker.Distance, 0f, segment.Length);
-                float end = routed ? path[walker.RouteIndex].EndDistance : segment.Length;
+                float end = routed ? action.EndDistance : segment.Length;
                 float toEnd = end - walker.Distance;
+                if (routed && (toEnd < 0 || (end < segment.Length && walker.RouteIndex + 1 < path.Length)))
+                {
+                    walker.Node = -1;
+                    walker.Crossing = false;
+                    walker.Arrived = false;
+                    return segment.Start.xz;
+                }
                 if (remaining < toEnd)
                 {
                     walker.Distance += remaining;
@@ -234,8 +347,15 @@ public partial struct PedestrianMovementSystem : ISystem
                 }
                 walker.Distance = 0f;
                 walker.Node = routed ? path[++walker.RouteIndex].Segment : segment.Next;
-                if ((uint)walker.Node >= (uint)segments.Length)
+                if ((uint)walker.Node >= (uint)segments.Length ||
+                    (walker.Node != segment.Next && (walker.Node == 0 ||
+                        (walker.Node != segment.Alternate && walker.Node != segment.Straight))) ||
+                    math.distancesq(segment.End, segments[walker.Node].Start) > 0.001f * 0.001f)
+                {
+                    walker.Node = -1;
+                    walker.Arrived = false;
                     return segment.End.xz;
+                }
                 if (routed) continue;
 
                 // Only skip complete laps after traversing all their gates on this signal snapshot.
@@ -255,53 +375,61 @@ public partial struct PedestrianMovementSystem : ISystem
     partial struct MoveJob : IJobEntity
     {
         [ReadOnly] public BlobAssetReference<PedestrianGraph> Graph;
-        [ReadOnly] public NativeParallelMultiHashMap<int2, Proposal> Grid;
+        [ReadOnly] public NativeParallelMultiHashMap<int2, int> Grid;
+        [ReadOnly] public NativeArray<int> Offsets;
+        [ReadOnly] public NativeArray<Proposal> Steps;
 
-        void Execute(Entity entity, ref PedestrianState walker, ref LocalTransform pose)
+        void Execute([ChunkIndexInQuery] int chunk, [EntityIndexInChunk] int row,
+            ref PedestrianState walker, ref LocalTransform pose)
         {
-            ref var segments = ref Graph.Value.Segments;
-            if ((uint)walker.Node >= (uint)segments.Length || !(segments[walker.Node].Length > 0f))
+            int index = Offsets[chunk] + row;
+            var step = Steps[index];
+            int previous = walker.Node;
+            if (step.Start.Equals(step.End) || Clear(index, step))
             {
-                walker.Crossing = false;
-                walker.Node = -1;
-                return;
+                walker = step.Next;
+                if ((uint)walker.Node >= (uint)Graph.Value.Segments.Length) return;
             }
-            int2 cell = Cell(Position(segments[walker.Node], walker.Distance).xz);
-            foreach (var step in Grid.GetValuesForKey(cell))
+            ref var edge = ref Graph.Value.Segments[walker.Node];
+            pose.Position = Position(edge, walker.Distance);
+            if (!walker.Oriented || previous != walker.Node)
             {
-                if (step.Owner != entity) continue;
-                if (step.Start.Equals(step.End) || Clear(step)) walker = step.Next;
-                if ((uint)walker.Node >= (uint)segments.Length) return;
-                ref var edge = ref segments[walker.Node];
-                pose.Position = Position(edge, walker.Distance);
                 pose.Rotation = quaternion.LookRotationSafe(edge.End - edge.Start, math.up());
-                return;
+                walker.Oriented = true;
             }
         }
 
-        bool Clear(in Proposal step)
+        bool Clear(int index, in Proposal step)
         {
             int2 cell = Cell(step.End);
+            bool queuing = step.Curb != 0 && step.ToCurb >= QueueLine - 0.4f;
+            float2 a = step.Ahead - step.Start;
+            bool predict = !step.Ahead.Equals(step.End);
             for (int x = -1; x <= 1; ++x)
             for (int y = -1; y <= 1; ++y)
-            foreach (var other in Grid.GetValuesForKey(cell + new int2(x, y)))
+            foreach (int neighbor in Grid.GetValuesForKey(cell + new int2(x, y)))
             {
-                if (step.Owner == other.Owner) continue;
+                if (index == neighbor) continue;
+                var other = Steps[neighbor];
                 // Reserve one waiting position per crossing direction. Release it
                 // as soon as its occupant commits, independently of the WALK timer.
-                if (step.Curb != 0 && step.Curb == other.Curb && step.ToCurb >= QueueLine - 0.4f &&
+                if (queuing && step.Curb == other.Curb &&
                     (step.ToCurb > other.ToCurb || (step.ToCurb == other.ToCurb &&
-                        step.Owner.Index > other.Owner.Index))) return false;
+                        step.Owner > other.Owner))) return false;
                 // The neighbour may yield to a third walker. Never rely on it moving.
                 if (math.distancesq(step.End, other.Start) < Spacing * Spacing) return false;
                 float2 delta = other.Start - step.Start;
-                float2 a = step.Ahead - step.Start, b = other.Ahead - other.Start;
+                float2 b = other.Ahead - other.Start;
+                // The two lookahead vectors normally span at most 1.2 m each.
+                // A large externally supplied step still gets the full test.
+                if (math.lengthsq(delta) > 3.2f * 3.2f &&
+                    math.max(math.lengthsq(a), math.lengthsq(b)) < 1.23f * 1.23f) continue;
                 // A following walker yields to the one ahead. Break simultaneous
                 // arrivals deterministically, independent of parallel insertion order.
                 float priority = math.dot(delta, a + b);
-                if (priority < 0f || (priority == 0f && step.Owner.Index < other.Owner.Index)) continue;
+                if (priority < 0f || (priority == 0f && step.Owner < other.Owner)) continue;
                 if (math.distancesq(step.End, other.End) < Spacing * Spacing) return false;
-                if (step.Ahead.Equals(step.End) || math.dot(delta, a) <= 0f || math.lengthsq(b) == 0f) continue;
+                if (!predict || math.dot(delta, a) <= 0f || math.lengthsq(b) == 0f) continue;
                 float2 relative = a - b;
                 float t = math.saturate(math.dot(delta, relative) / math.max(1e-6f, math.lengthsq(relative)));
                 if (math.lengthsq(delta - t * relative) < Spacing * Spacing) return false;

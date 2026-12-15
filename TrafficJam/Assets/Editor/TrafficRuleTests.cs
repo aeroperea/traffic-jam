@@ -43,7 +43,7 @@ public class TrafficRuleTests
         Assert.IsFalse(signal.HasGrant(0));
     }
 
-    static BlobAssetReference<RoadGraph> BuildGraph()
+    static BlobAssetReference<RoadGraph> BuildGraph(float approachLength = 20f, bool parallelLanes = false)
     {
         using var builder = new BlobBuilder(Allocator.Temp);
         ref var graph = ref builder.ConstructRoot<RoadGraph>();
@@ -52,6 +52,7 @@ public class TrafficRuleTests
         var lanes = builder.Allocate(ref graph.Lanes, 19);
         for (int i = 0; i < lanes.Length; i++)
             lanes[i] = new RoadLane { Length = 20 };
+        lanes[0] = new RoadLane { Length = approachLength };
         lanes[1] = Connector(1, RoadDirection.North, RoadDirection.South);
         lanes[5] = Connector(1, RoadDirection.East, RoadDirection.West);
         lanes[7] = Connector(1, RoadDirection.North, RoadDirection.West);
@@ -61,6 +62,8 @@ public class TrafficRuleTests
         lanes[14] = Connector(1, RoadDirection.North, RoadDirection.East);
         lanes[16] = Connector(2, RoadDirection.North, RoadDirection.South);
         lanes[18] = Connector(2, RoadDirection.North, RoadDirection.West);
+        if (parallelLanes)
+            builder.Construct(ref graph.LaneChanges, new LaneChangeLink { From = 0, To = 3, Spacing = 4 });
         return builder.CreateBlobAssetReference<RoadGraph>(Allocator.Persistent);
     }
 
@@ -82,6 +85,112 @@ public class TrafficRuleTests
         var entity = em.CreateEntity(typeof(JunctionSignal));
         em.SetComponentData(entity, new JunctionSignal { RoadIndex = road });
         return entity;
+    }
+
+    [TestCase(63)]   // Single pass with and without the terminal vehicle.
+    [TestCase(64)]   // Switch from a parallel snapshot to a single pass.
+    [TestCase(256)]  // Span multiple entity chunks.
+    public void LongQueueOnlyOffersItsHeadEvenWhenTheLeaderHasNoCrossing(int count)
+    {
+        using var blob = BuildGraph(3200);
+        using var world = new World("Long approach");
+        var system = world.CreateSystem<VehicleTrafficSystem>();
+        var em = world.EntityManager;
+        var controller = AddNetwork(em, blob);
+        // Span several entity chunks and spatial bins. Older trip IDs trail the leader.
+        var tail = AddVehicle(em, 1, 4, 5, 0, 1, 2);
+        Entity front = default;
+        for (int id = 2; id <= count; ++id)
+            front = AddVehicle(em, (uint)id, 4, 5 + 12 * (id - 1), 0, 1, 2);
+        var terminal = AddVehicle(em, 257, 4, 5 + 12 * (count - 1) + 35, 0);
+        system.Update(world.Unmanaged);
+        Assert.AreEqual(0, em.GetComponentData<JunctionSignal>(controller).OccupantTripId);
+        Assert.AreEqual(5.5f, em.GetComponentData<VehicleMotionLimit>(tail).MaxAdvance);
+        Assert.AreEqual(28.5f, em.GetComponentData<VehicleMotionLimit>(front).MaxAdvance);
+
+        em.DestroyEntity(terminal);
+        system.Update(world.Unmanaged);
+        Assert.AreEqual(count, em.GetComponentData<JunctionSignal>(controller).OccupantTripId);
+        Assert.IsTrue(float.IsPositiveInfinity(em.GetComponentData<VehicleMotionLimit>(front).MaxAdvance));
+    }
+
+    [Test]
+    public void EmptyFleetAdvancesSignalsAndReleasesOldGrants()
+    {
+        using var blob = BuildGraph();
+        using var world = new World("Empty road");
+        var system = world.CreateSystem<VehicleTrafficSystem>();
+        var em = world.EntityManager;
+        var controller = AddNetwork(em, blob);
+        em.SetComponentData(controller, new JunctionSignal
+        {
+            RoadIndex = 1, StartOffsetSeconds = 1, OccupantTripId = 1, RightOnRedTripId = 1
+        });
+        system.Update(world.Unmanaged);
+        var signal = em.GetComponentData<JunctionSignal>(controller);
+        Assert.AreEqual(SignalPhase.NorthSouthYellow, signal.Phase);
+        Assert.AreEqual(0, signal.OccupantTripId);
+        Assert.AreEqual(0, signal.SecondTripId);
+        Assert.AreEqual(0, signal.RightOnRedTripId);
+    }
+
+    [Test]
+    public void MissingGraphClearsOldLimitsAndGrantsBeforeRebake()
+    {
+        using var blob = BuildGraph();
+        using var world = new World("Graph unload");
+        var em = world.EntityManager;
+        var system = world.CreateSystem<VehicleTrafficSystem>();
+        var controller = AddNetwork(em, blob);
+        var car = AddVehicle(em, 7, 4, 18, 0, 1, 2);
+        system.Update(world.Unmanaged);
+        Assert.IsTrue(em.GetComponentData<JunctionSignal>(controller).HasGrant(7));
+        Assert.Greater(em.GetComponentData<VehicleMotionLimit>(car).MaxAdvance, 0f);
+
+        using var network = em.CreateEntityQuery(ComponentType.ReadOnly<RoadNetwork>());
+        em.SetComponentData(network.GetSingletonEntity(), default(RoadNetwork));
+        em.SetComponentData(car, new VehicleState { LaneId = 0, Distance = 18, RedStopTime = 0.75f });
+        system.Update(world.Unmanaged);
+        Assert.IsFalse(em.GetComponentData<JunctionSignal>(controller).HasGrant(7));
+        Assert.AreEqual(0, em.GetComponentData<VehicleMotionLimit>(car).MaxAdvance);
+        Assert.AreEqual(0, em.GetComponentData<VehicleState>(car).RedStopTime);
+    }
+
+    [Test]
+    public void AReusedTripIdDoesNotBypassAnotherVehiclesGrantOrBumper()
+    {
+        using var blob = BuildGraph();
+        using var world = new World("Trip ID reuse");
+        var em = world.EntityManager;
+        var system = world.CreateSystem<VehicleTrafficSystem>();
+        AddNetwork(em, blob);
+        var north = AddVehicle(em, 1, 4, 18, 0, 1, 2);
+        var east = AddVehicle(em, 1, 4, 18, 4, 5, 6);
+        var follower = AddVehicle(em, 1, 4, 8, 0, 1, 2);
+        system.Update(world.Unmanaged);
+        Assert.Greater(em.GetComponentData<VehicleMotionLimit>(north).MaxAdvance, 0f);
+        Assert.AreEqual(0, em.GetComponentData<VehicleMotionLimit>(east).MaxAdvance);
+        Assert.AreEqual(3.5f, em.GetComponentData<VehicleMotionLimit>(follower).MaxAdvance);
+    }
+
+    [Test]
+    public void AStaleLaneChangeCannotHideACommittedVehicleFromAConflictingGreen()
+    {
+        using var blob = BuildGraph(parallelLanes: true);
+        using var world = new World("Stale lane change");
+        var em = world.EntityManager;
+        var system = world.CreateSystem<VehicleTrafficSystem>();
+        var controller = AddNetwork(em, blob);
+        var inside = AddVehicle(em, 1, 4, 18, 0, 1, 2);
+        em.SetComponentData(inside, new VehicleState { LaneId = 1, RouteIndex = 1, Distance = 2 });
+        em.AddComponentData(inside, new VehicleLaneChange { TargetLane = 3, Remaining = 0.1f });
+        var east = AddVehicle(em, 2, 4, 18, 4, 5, 6);
+        em.SetComponentData(controller, new JunctionSignal { RoadIndex = 1, Phase = SignalPhase.EastWestGreen });
+        system.Update(world.Unmanaged);
+        var signal = em.GetComponentData<JunctionSignal>(controller);
+        Assert.IsTrue(signal.HasGrant(1));
+        Assert.IsFalse(signal.HasGrant(2));
+        Assert.AreEqual(0, em.GetComponentData<VehicleMotionLimit>(east).MaxAdvance);
     }
 
     [TestCase(1, 2, 9, 10, true)]   // Both straight

@@ -35,7 +35,7 @@ public sealed class CarAuthoring : MonoBehaviour
                 Width = WidthOf(mesh)
             });
             AddComponent<VehicleState>(entity);
-            AddComponent<VehicleLaneChange>(entity);
+            // The spawner adds lane-change state only on networks with lateral links.
             AddComponent<VehicleTrip>(entity);
             AddComponent<VehicleMotionLimit>(entity);
             AddComponent<VehicleMotion>(entity);

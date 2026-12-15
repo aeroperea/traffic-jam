@@ -17,7 +17,23 @@ public partial struct VehicleTrafficSystem : ISystem
     const float BinLength = 32f;
     const int MaxBin = 127;
 
-    static int Bin(float distance) => (int)math.clamp(distance / BinLength, 0f, MaxBin);
+    // Adjacent lanes have consecutive keys. An odd stride keeps successive bins
+    // distinct in power-of-two hash tables even when the lane count is a power of two.
+    readonly struct LaneBins
+    {
+        readonly int stride, last;
+
+        public LaneBins(int lanes)
+        {
+            stride = lanes | 1;
+            // On exceptionally large graphs, merge the tail bins instead of
+            // truncating lane IDs or letting lane + bin * stride overflow.
+            last = math.min(MaxBin, int.MaxValue / stride - 1);
+        }
+
+        public int Cell(float distance) => (int)math.clamp(distance / BinLength, 0f, last);
+        public int Key(int lane, int cell) => lane + cell * stride;
+    }
 
     struct Occupant
     {
@@ -30,24 +46,26 @@ public partial struct VehicleTrafficSystem : ISystem
     struct Crossing
     {
         public uint TripId;
-        public int ConnectorIndex, Approach, Exit, BeyondExit;
-        public float Distance, HalfLength, Overhang;
+        public int VehicleIndex, ConnectorIndex, Approach, Exit, BeyondExit;
+        // Applicants need their full body length on the far side. Committed cars
+        // report only the remaining rear obstruction on their original approach.
+        public float Clearance, Distance;
         public ApproachPhase Phase;
         public byte EntrySide, ExitSide;
         public RoadDirection From => (RoadDirection)EntrySide;
         public RoadDirection To => (RoadDirection)ExitSide;
         public bool Committed => Phase == ApproachPhase.Entering || Phase == ApproachPhase.Inside;
+        public float Overhang => Committed ? Clearance : 0f;
     }
 
     struct CrossingGrant
     {
-        public uint TripId;
-        public int ConnectorIndex, Approach;
+        public int VehicleIndex, ConnectorIndex, Approach;
         public float Overhang;
 
         public CrossingGrant(in Crossing car)
         {
-            TripId = car.TripId;
+            VehicleIndex = car.VehicleIndex;
             ConnectorIndex = car.ConnectorIndex;
             Approach = car.Approach;
             Overhang = car.Overhang;
@@ -61,9 +79,10 @@ public partial struct VehicleTrafficSystem : ISystem
         public CrossingGrant First, Second;
         public bool AllowRedStop, NorthSouthGreen;
 
-        public bool Granted(uint trip, int connector) =>
-            trip != 0 && ((First.TripId == trip && First.ConnectorIndex == connector) ||
-                          (Second.TripId == trip && Second.ConnectorIndex == connector));
+        // Entity indices are unique within this snapshot even if a trip ID wraps.
+        public bool Granted(int vehicle, int connector) =>
+            (First.VehicleIndex == vehicle && First.ConnectorIndex == connector) ||
+            (Second.VehicleIndex == vehicle && Second.ConnectorIndex == connector);
 
         public float Overhang(int approach) => math.max(
             First.Approach == approach ? First.Overhang : 0f,
@@ -86,35 +105,90 @@ public partial struct VehicleTrafficSystem : ISystem
     {
         var graph = SystemAPI.GetSingleton<RoadNetwork>().Graph;
         var settings = SystemAPI.GetSingleton<TrafficSettings>();
-        int capacity = math.max(1, vehicles.CalculateEntityCountWithoutFiltering());
+        int capacity = vehicles.CalculateEntityCountWithoutFiltering();
         var allocator = state.WorldUpdateAllocator;
         int signalCount = junctions.CalculateEntityCountWithoutFiltering();
-        bool parallelLanes = graph.IsCreated && graph.Value.LaneChanges.Length > 0;
-        var changes = SystemAPI.GetComponentLookup<VehicleLaneChange>(true);
-        var lanes = new NativeParallelMultiHashMap<int2, Occupant>(parallelLanes ? 2 * capacity : capacity, allocator);
-        var crossings = new NativeParallelMultiHashMap<int, Crossing>(signalCount > 0 ? capacity : 1, allocator);
-        var decisions = new NativeParallelHashMap<int, JunctionDecision>(math.max(1, signalCount), allocator);
         float dt = SystemAPI.Time.DeltaTime;
-
-        var snapshot = new ObserveJob
+        if (capacity == 0 || !graph.IsCreated)
         {
-            Graph = graph, FallbackLength = settings.VehicleLength, MinGap = settings.MinGap,
-            HasSignals = signalCount > 0, Changes = changes, ParallelLanes = parallelLanes,
-            Lanes = lanes.AsParallelWriter(), Crossings = crossings.AsParallelWriter()
-        }.ScheduleParallel(state.Dependency);
+            // A network component can survive its blob during a live rebake.
+            if (capacity != 0)
+                state.Dependency = new ClearLimitsJob().ScheduleParallel(state.Dependency);
+            if (signalCount > 0)
+                state.Dependency = new EmptySignalsJob { Settings = settings, DeltaTime = dt }
+                    .ScheduleParallel(state.Dependency);
+            return;
+        }
+        bool parallelLanes = graph.Value.LaneChanges.Length > 0;
+        var changes = SystemAPI.GetComponentLookup<VehicleLaneChange>(true);
+        var bins = new LaneBins(graph.Value.Lanes.Length);
+        var lanes = new NativeParallelMultiHashMap<int, Occupant>(parallelLanes ? 2 * capacity : capacity, allocator);
+        var decisions = new NativeParallelHashMap<int, JunctionDecision>(math.max(1, signalCount), allocator);
+        var crossings = new NativeParallelMultiHashMap<int, Crossing>(signalCount > 0 ? capacity : 1, allocator);
 
-        // Each signal owns its road index. No junction waits on another junction's decisions.
-        var signals = new ResolveJob
+        // A small fleet can span several nearly empty archetypes. Publish its
+        // crossings with the occupancy snapshot and check the few applicants later.
+        bool small = capacity <= 64;
+        var occupancy = new OccupancyJob
         {
-            Graph = graph, Settings = settings, DeltaTime = dt, Lanes = lanes,
-            Crossings = crossings, Decisions = decisions.AsParallelWriter()
-        }.ScheduleParallel(snapshot);
+            Graph = graph, FallbackLength = settings.VehicleLength, Changes = changes,
+            ParallelLanes = parallelLanes, Lanes = lanes.AsParallelWriter(), Bins = bins,
+            Gather = small && signalCount > 0, MinGap = settings.MinGap, Crossings = crossings.AsParallelWriter()
+        };
+        var snapshot = small ? occupancy.Schedule(state.Dependency) : occupancy.ScheduleParallel(state.Dependency);
 
-        state.Dependency = new LimitJob
+        if (signalCount > 0)
         {
-            Graph = graph, Settings = settings, DeltaTime = dt, Lanes = lanes, Decisions = decisions,
+            // Filter queues across vehicle chunks. The controllers for an entire city
+            // can share one chunk, so doing this inside Resolve serializes long queues.
+            if (!small)
+            {
+                snapshot = new ObserveJob
+                {
+                    Graph = graph, FallbackLength = settings.VehicleLength, MinGap = settings.MinGap,
+                    Changes = changes, ParallelLanes = parallelLanes,
+                    Lanes = lanes, Bins = bins, Crossings = crossings.AsParallelWriter()
+                }.ScheduleParallel(snapshot);
+            }
+
+            var signals = new ResolveJob
+            {
+                Graph = graph, Settings = settings, DeltaTime = dt, Lanes = lanes, Bins = bins, CheckHeads = small,
+                Crossings = crossings, Decisions = decisions.AsParallelWriter()
+            };
+            snapshot = junctions.CalculateChunkCountWithoutFiltering() == 1
+                ? signals.Schedule(snapshot) : signals.ScheduleParallel(snapshot);
+        }
+
+        var limits = new LimitJob
+        {
+            Graph = graph, Settings = settings, DeltaTime = dt, Lanes = lanes, Bins = bins, Decisions = decisions,
             Changes = changes, ParallelLanes = parallelLanes
-        }.ScheduleParallel(signals);
+        };
+        state.Dependency = small ? limits.Schedule(snapshot) : limits.ScheduleParallel(snapshot);
+    }
+
+    [BurstCompile, WithAll(typeof(VehicleTrip), typeof(VehicleSize), typeof(RouteLane))]
+    partial struct ClearLimitsJob : IJobEntity
+    {
+        void Execute(ref VehicleState car, ref VehicleMotionLimit limit)
+        {
+            car.RedStopTime = 0f;
+            limit = default;
+        }
+    }
+
+    [BurstCompile]
+    partial struct EmptySignalsJob : IJobEntity
+    {
+        public TrafficSettings Settings;
+        public float DeltaTime;
+
+        void Execute(ref JunctionSignal signal)
+        {
+            signal.Advance(DeltaTime, Settings, false, false);
+            signal.OccupantTripId = signal.SecondTripId = signal.RightOnRedTripId = 0;
+        }
     }
 
     // A live rebake can invalidate an in-flight route before progress retires it.
@@ -135,13 +209,14 @@ public partial struct VehicleTrafficSystem : ISystem
     static int Turn(RoadDirection from, RoadDirection to) => ((int)to - (int)from + 4) % 4;
 
     [BurstCompile]
-    partial struct ObserveJob : IJobEntity
+    partial struct OccupancyJob : IJobEntity
     {
         [ReadOnly] public BlobAssetReference<RoadGraph> Graph;
         public float FallbackLength, MinGap;
-        public bool HasSignals, ParallelLanes;
+        public bool ParallelLanes, Gather;
+        public LaneBins Bins;
         [ReadOnly] public ComponentLookup<VehicleLaneChange> Changes;
-        public NativeParallelMultiHashMap<int2, Occupant>.ParallelWriter Lanes;
+        public NativeParallelMultiHashMap<int, Occupant>.ParallelWriter Lanes;
         public NativeParallelMultiHashMap<int, Crossing>.ParallelWriter Crossings;
 
         void Execute(Entity entity, in VehicleTrip trip, in VehicleState car, in VehicleSize size, in DynamicBuffer<RouteLane> route)
@@ -152,56 +227,108 @@ public partial struct VehicleTrafficSystem : ISystem
             float half = HalfLength(size, FallbackLength);
             // A live rebake can shorten a lane before progress consumes the seam.
             float length = graph.Lanes[car.LaneId].Length;
-            int cell = Bin(math.min(car.Distance, length));
+            int cell = Bins.Cell(math.min(car.Distance, length));
             var occupant = new Occupant { TripId = trip.Id, Distance = car.Distance, HalfLength = half };
-            Lanes.Add(new int2(car.LaneId, cell), occupant);
+            Lanes.Add(Bins.Key(car.LaneId, cell), occupant);
+            bool changing = false;
             if (ParallelLanes && Changes.TryGetComponent(entity, out var change) && change.Active)
             {
-                Lanes.Add(new int2(change.TargetLane, cell), occupant);
-                return;
+                changing = true;
+                if ((uint)change.TargetLane < (uint)graph.Lanes.Length && change.TargetLane != car.LaneId)
+                    Lanes.Add(Bins.Key(change.TargetLane, cell), occupant);
             }
-            if (!HasSignals) return;
-
-            // Identify the same movement while approaching, on the connector and
-            // while the rear still projects into it. Keep its direction after turning.
-            int index = car.RouteIndex;
-            int connector;
-            if (Junction(ref graph, car.LaneId)) connector = index;
-            else if (index > 0 && car.Distance < half && Junction(ref graph, route[index - 1].LaneId))
-                connector = index - 1;
-            else if (index + 2 < route.Length && Junction(ref graph, route[index + 1].LaneId))
-                connector = index + 1;
-            else return;
-
-            var lane = graph.Lanes[route[connector].LaneId];
-            if (!DirectionByteCodec.TryUnpack(lane.DirectionKey, out var to, out var from)) return;
-            // Tolerate roundoff at an exact stop.
-            float toLine = length - car.Distance - half;
-            var phase = ApproachPhase.Approaching;
-            if (connector <= index) phase = ApproachPhase.Inside;
-            else if (toLine < -LineEpsilon) phase = ApproachPhase.Entering;
-            else if (NearStopLine(toLine))
-                phase = car.Speed == 0f && car.RedStopTime >= RequiredRedStop
-                    ? ApproachPhase.StoppedOnRed : ApproachPhase.AtLine;
-            float fromLine = connector < index ? lane.Length + car.Distance : car.Distance;
-            Crossings.Add(lane.RoadIndex, new Crossing
-            {
-                TripId = trip.Id, ConnectorIndex = connector,
-                Approach = connector > 0 ? route[connector - 1].LaneId : -1,
-                Exit = connector + 1 < route.Length ? route[connector + 1].LaneId : -1,
-                BeyondExit = connector + 2 < route.Length ? route[connector + 2].LaneId : -1,
-                Distance = car.Distance, HalfLength = half, EntrySide = (byte)from, ExitSide = (byte)to,
-                Overhang = connector <= index ? math.max(0f, half + MinGap - fromLine) : 0f,
-                Phase = phase
-            });
+            if (Gather)
+                Publish(ref graph, entity.Index, trip.Id, car, route, half, MinGap, changing, Crossings, Bins, default);
         }
+    }
+
+    [BurstCompile]
+    partial struct ObserveJob : IJobEntity
+    {
+        [ReadOnly] public BlobAssetReference<RoadGraph> Graph;
+        [ReadOnly] public NativeParallelMultiHashMap<int, Occupant> Lanes;
+        public LaneBins Bins;
+        [ReadOnly] public ComponentLookup<VehicleLaneChange> Changes;
+        public NativeParallelMultiHashMap<int, Crossing>.ParallelWriter Crossings;
+        public float FallbackLength, MinGap;
+        public bool ParallelLanes;
+
+        void Execute(Entity entity, in VehicleTrip trip, in VehicleState car, in VehicleSize size, in DynamicBuffer<RouteLane> route)
+        {
+            if (trip.Status != TripStatus.Driving) return;
+            ref var graph = ref Graph.Value;
+            if (!CurrentLaneValid(ref graph, car, route)) return;
+            float half = HalfLength(size, FallbackLength);
+            bool changing = ParallelLanes && Changes.TryGetComponent(entity, out var change) && change.Active;
+            Publish(ref graph, entity.Index, trip.Id, car, route, half, MinGap, changing, Crossings, Bins, Lanes);
+        }
+    }
+
+    static void Publish(ref RoadGraph graph, int vehicle, uint trip, in VehicleState car, in DynamicBuffer<RouteLane> route,
+        float half, float minGap, bool changing, NativeParallelMultiHashMap<int, Crossing>.ParallelWriter crossings,
+        LaneBins bins, in NativeParallelMultiHashMap<int, Occupant> snapshot)
+    {
+        // Identify the same movement while approaching, on the connector and
+        // while the rear still projects into it. Keep its direction after turning.
+        int index = car.RouteIndex;
+        int connector;
+        if (Junction(ref graph, car.LaneId)) connector = index;
+        else if (index > 0 && car.Distance < half && Junction(ref graph, route[index - 1].LaneId))
+            connector = index - 1;
+        else if (index + 2 < route.Length && Junction(ref graph, route[index + 1].LaneId))
+            connector = index + 1;
+        else return;
+
+        var phase = ApproachPhase.Inside;
+        if (connector > index)
+        {
+            float length = graph.Lanes[car.LaneId].Length;
+            float toLine = length - car.Distance - half;
+            if (toLine < -LineEpsilon) phase = ApproachPhase.Entering;
+            else
+            {
+                // Only the head of a queue can apply. Committed cars bypass this test.
+                if (changing) return;
+                if (snapshot.IsCreated && !IsFirst(snapshot, bins, car.LaneId, length, car.Distance, trip)) return;
+                phase = !NearStopLine(toLine) ? ApproachPhase.Approaching :
+                    car.Speed == 0f && car.RedStopTime >= RequiredRedStop
+                        ? ApproachPhase.StoppedOnRed : ApproachPhase.AtLine;
+            }
+        }
+        ref var lane = ref graph.Lanes[route[connector].LaneId];
+        if (!DirectionByteCodec.TryUnpack(lane.DirectionKey, out var to, out var from)) return;
+        float fromLine = connector < index ? lane.Length + car.Distance : car.Distance;
+        crossings.Add(lane.RoadIndex, new Crossing
+        {
+            TripId = trip, VehicleIndex = vehicle, ConnectorIndex = connector, Distance = car.Distance,
+            Approach = connector > 0 ? route[connector - 1].LaneId : -1,
+            Exit = connector + 1 < route.Length ? route[connector + 1].LaneId : -1,
+            BeyondExit = connector + 2 < route.Length ? route[connector + 2].LaneId : -1,
+            EntrySide = (byte)from, ExitSide = (byte)to,
+            Clearance = phase == ApproachPhase.Inside ? math.max(0f, half + minGap - fromLine) :
+                phase == ApproachPhase.Entering ? 0f : 2f * half,
+            Phase = phase
+        });
+    }
+
+    static bool IsFirst(in NativeParallelMultiHashMap<int, Occupant> lanes, LaneBins bins,
+        int lane, float length, float distance, uint trip)
+    {
+        int end = bins.Cell(length);
+        for (int cell = math.min(end, bins.Cell(distance)); cell <= end; ++cell)
+            foreach (var other in lanes.GetValuesForKey(bins.Key(lane, cell)))
+                if (other.Distance > distance || (other.Distance == distance && other.TripId < trip))
+                    return false;
+        return true;
     }
 
     [BurstCompile]
     partial struct ResolveJob : IJobEntity
     {
         [ReadOnly] public BlobAssetReference<RoadGraph> Graph;
-        [ReadOnly] public NativeParallelMultiHashMap<int2, Occupant> Lanes;
+        [ReadOnly] public NativeParallelMultiHashMap<int, Occupant> Lanes;
+        public LaneBins Bins;
+        public bool CheckHeads;
         [ReadOnly] public NativeParallelMultiHashMap<int, Crossing> Crossings;
         public NativeParallelHashMap<int, JunctionDecision>.ParallelWriter Decisions;
         public TrafficSettings Settings;
@@ -264,13 +391,14 @@ public partial struct VehicleTrafficSystem : ISystem
                 // from rest. Recheck priority and the exit until the bumper enters.
                 if (onRed && (car.Phase == ApproachPhase.Approaching || Turn(car.From, car.To) != 3 ||
                     (car.Phase != ApproachPhase.StoppedOnRed && car.TripId != signal.RightOnRedTripId))) continue;
-                if (first.TripId != 0 && (first.Approach == car.Approach || first.Exit == car.Exit ||
+                if (first.TripId != 0 && (first.TripId == car.TripId || first.Approach == car.Approach || first.Exit == car.Exit ||
                     first.To == car.To || ((int)first.From + 2) % 4 != (int)car.From || !StraightOrRight(car)))
                     continue;
-                if (!IsFirst(car) || !ExitFree(car)) continue;
                 bool retained = signal.HasGrant(car.TripId);
                 bool keepBest = signal.HasGrant(best.TripId);
-                if (best.TripId == 0 || (retained != keepBest ? retained : car.TripId < best.TripId))
+                if ((best.TripId == 0 || (retained != keepBest ? retained : car.TripId < best.TripId)) &&
+                    (!CheckHeads || IsFirst(Lanes, Bins, car.Approach, Graph.Value.Lanes[car.Approach].Length,
+                        car.Distance, car.TripId)) && ExitFree(car))
                     best = car;
             }
             return best;
@@ -282,21 +410,11 @@ public partial struct VehicleTrafficSystem : ISystem
             return turn == 2 || turn == 3;
         }
 
-        bool IsFirst(in Crossing car)
-        {
-            int end = Bin(Graph.Value.Lanes[car.Approach].Length);
-            for (int cell = math.min(end, Bin(car.Distance)); cell <= end; ++cell)
-                foreach (var other in Lanes.GetValuesForKey(new int2(car.Approach, cell)))
-                    if (other.Distance > car.Distance || (other.Distance == car.Distance && other.TripId < car.TripId))
-                        return false;
-            return true;
-        }
-
         bool RearBlocks(int lane, float offset, float required)
         {
-            int end = Bin(Graph.Value.Lanes[lane].Length);
+            int end = Bins.Cell(Graph.Value.Lanes[lane].Length);
             for (int cell = 0; cell <= end; ++cell)
-                foreach (var other in Lanes.GetValuesForKey(new int2(lane, cell)))
+                foreach (var other in Lanes.GetValuesForKey(Bins.Key(lane, cell)))
                     if (offset + other.Distance - other.HalfLength <= required) return true;
             return false;
         }
@@ -308,7 +426,7 @@ public partial struct VehicleTrafficSystem : ISystem
                 car.BeyondExit < -1 || car.BeyondExit >= graph.Lanes.Length) return false;
             // The entire car must fit beyond the connector while leaving a safe gap.
             // A long truck's rear can still occupy the first outbound tile from the second.
-            float required = 2f * car.HalfLength + Settings.MinGap;
+            float required = car.Clearance + Settings.MinGap;
             if (RearBlocks(car.Exit, 0f, required)) return false;
 
             float length = graph.Lanes[car.Exit].Length;
@@ -320,7 +438,7 @@ public partial struct VehicleTrafficSystem : ISystem
                 if (length < required) return false;
                 int nextRoad = graph.Lanes[car.BeyondExit].RoadIndex;
                 foreach (var other in Crossings.GetValuesForKey(nextRoad))
-                    if (other.Approach == car.Exit && length - other.Overhang <= 2f * car.HalfLength)
+                    if (other.Approach == car.Exit && length - other.Overhang <= car.Clearance)
                         return false;
                 return true;
             }
@@ -333,7 +451,8 @@ public partial struct VehicleTrafficSystem : ISystem
     partial struct LimitJob : IJobEntity
     {
         [ReadOnly] public BlobAssetReference<RoadGraph> Graph;
-        [ReadOnly] public NativeParallelMultiHashMap<int2, Occupant> Lanes;
+        [ReadOnly] public NativeParallelMultiHashMap<int, Occupant> Lanes;
+        public LaneBins Bins;
         [ReadOnly] public NativeParallelHashMap<int, JunctionDecision> Decisions;
         [ReadOnly] public ComponentLookup<VehicleLaneChange> Changes;
         public bool ParallelLanes;
@@ -349,8 +468,10 @@ public partial struct VehicleTrafficSystem : ISystem
             if (trip.Status != TripStatus.Driving) return;
             ref var graph = ref Graph.Value;
             if (!CurrentLaneValid(ref graph, car, route)) return;
-            var road = graph.Roads[graph.Lanes[car.LaneId].RoadIndex];
-            float target = math.min(Settings.CruiseSpeed, road.SpeedLimitKph / 3.6f);
+            ref var current = ref graph.Lanes[car.LaneId];
+            ushort speedLimit = current.SpeedLimitKph != 0 ? current.SpeedLimitKph :
+                graph.Roads[current.RoadIndex].SpeedLimitKph;
+            float target = math.min(Settings.CruiseSpeed, speedLimit / 3.6f);
             float half = HalfLength(size, Settings.VehicleLength);
             float gap = half + Settings.MinGap;
             float brake = math.max(0.01f, Settings.Braking);
@@ -363,21 +484,22 @@ public partial struct VehicleTrafficSystem : ISystem
             if (ParallelLanes && Changes.TryGetComponent(entity, out var change) && change.Active)
             {
                 // No longitudinal seam until the lateral sweep is complete.
-                maxAdvance = graph.Lanes[car.LaneId].Length - car.Distance - gap - Settings.VehicleLength * 0.5f;
+                maxAdvance = current.Length - car.Distance - gap - Settings.VehicleLength * 0.5f;
                 if ((uint)change.TargetLane >= (uint)graph.Lanes.Length) return;
-                maxAdvance = LeaderLimit(change.TargetLane, offset, gap, trip.Id, maxAdvance);
+                maxAdvance = LeaderLimit(change.TargetLane, graph.Lanes[change.TargetLane].Length,
+                    offset, gap, trip.Id, car.Distance, maxAdvance);
             }
             for (int i = car.RouteIndex; i < route.Length && offset <= horizon; ++i)
             {
                 int lane = route[i].LaneId;
                 if ((uint)lane >= (uint)graph.Lanes.Length) break;
-                if (i > car.RouteIndex && Junction(ref graph, lane))
+                ref var segment = ref graph.Lanes[lane];
+                if (i > car.RouteIndex && graph.Roads[segment.RoadIndex].Type == RoadAuthoring.RoadType.Intersection)
                 {
-                    var connector = graph.Lanes[lane];
-                    Decisions.TryGetValue(connector.RoadIndex, out var decision);
+                    Decisions.TryGetValue(segment.RoadIndex, out var decision);
                     if (decision.AllowRedStop && i == car.RouteIndex + 1 && car.Speed == 0f &&
                         NearStopLine(offset - half) &&
-                        DirectionByteCodec.TryUnpack(connector.DirectionKey, out var to, out var from) &&
+                        DirectionByteCodec.TryUnpack(segment.DirectionKey, out var to, out var from) &&
                         Turn(from, to) == 3)
                     {
                         bool ns = from == RoadDirection.North || from == RoadDirection.South;
@@ -385,30 +507,32 @@ public partial struct VehicleTrafficSystem : ISystem
                             car.RedStopTime = math.min(RequiredRedStop, stopped + DeltaTime);
                     }
                     // A loop can revisit the same junction. Grant only this occurrence.
-                    if (!decision.Granted(trip.Id, i))
+                    if (trip.Id == 0 || !decision.Granted(entity.Index, i))
                     {
                         maxAdvance = offset - half - decision.Overhang(route[i - 1].LaneId);
                         break;
                     }
                 }
-                maxAdvance = LeaderLimit(lane, offset, gap, trip.Id, maxAdvance);
+                maxAdvance = LeaderLimit(lane, segment.Length, offset, gap, trip.Id, car.Distance, maxAdvance);
                 if (maxAdvance < float.PositiveInfinity) break;
-                offset += graph.Lanes[lane].Length;
+                offset += segment.Length;
             }
             limit.MaxAdvance = math.max(0, maxAdvance);
             float safeSpeedSquared = 2f * brake * limit.MaxAdvance;
             limit.TargetSpeed = safeSpeedSquared < target * target ? math.sqrt(safeSpeedSquared) : target;
         }
 
-        float LeaderLimit(int lane, float offset, float gap, uint trip, float maxAdvance)
+        float LeaderLimit(int lane, float length, float offset, float gap, uint trip, float distance, float maxAdvance)
         {
-            int lastBin = Bin(Graph.Value.Lanes[lane].Length);
-            for (int cell = math.min(lastBin, Bin(-offset)); cell <= lastBin; ++cell)
+            int lastBin = Bins.Cell(length);
+            for (int cell = math.min(lastBin, Bins.Cell(-offset)); cell <= lastBin; ++cell)
             {
-                foreach (var other in Lanes.GetValuesForKey(new int2(lane, cell)))
+                foreach (var other in Lanes.GetValuesForKey(Bins.Key(lane, cell)))
                 {
                     float ahead = offset + other.Distance;
-                    if (other.TripId != trip && ahead >= 0)
+                    // Skip our own snapshot on repeated lanes. A recycled ID alone
+                    // should not make a distinct leader disappear from the queue.
+                    if (ahead >= 0 && (other.TripId != trip || other.Distance != distance))
                         maxAdvance = math.min(maxAdvance, ahead - gap - other.HalfLength);
                 }
                 // The baker records the longest vehicle in the fleet. A truck

@@ -36,7 +36,9 @@ public struct VehicleTrip : IComponentData
 
 public struct NeedsVehicleRoute : IComponentData, IEnableableComponent { }
 
-[InternalBufferCapacity(6)]
+// Short trips stay inline. Longer trips spill once when the solver knows their length.
+// Keep full-width lane IDs for large road networks.
+[InternalBufferCapacity(4)]
 public struct RouteLane : IBufferElementData
 {
     public int LaneId;
@@ -93,13 +95,15 @@ public struct VehicleOrder : IBufferElementData
     public int DestinationLane;
 }
 
-public struct VehicleRequester : IComponentData
+// The reservation must survive an external despawn until the adapter reports
+// failure and the retirement system releases its bay at the fixed-step boundary.
+public struct VehicleRequester : ICleanupComponentData
 {
     public Entity Value, Bay;
 }
 
 public struct ParkingBay : IComponentData { public bool Reserved; }
-public struct ParkedVehicle : IComponentData
+public struct ParkedVehicle : ICleanupComponentData
 {
     public Entity Bay;
     public float Remaining;

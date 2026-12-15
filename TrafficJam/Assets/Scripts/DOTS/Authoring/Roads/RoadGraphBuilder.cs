@@ -259,6 +259,10 @@ public static class RoadGraphBuilder
         }
 
         int last = samples.Count - 1;
+        var axis = VehiclePose.AxisOf(samples[first + 1].Position - samples[first].Position);
+        for (int n = first + 2; n <= last && axis != RoadAxis.None; ++n)
+            if (VehiclePose.AxisOf(samples[n].Position - samples[n - 1].Position) != axis)
+                axis = RoadAxis.None;
         ports = new Ports
         {
             Start = samples[first].Position,
@@ -279,6 +283,8 @@ public static class RoadGraphBuilder
             FirstSample = first,
             SampleCount = (ushort)nodes.Length,
             Length = length,
+            Axis = axis,
+            SpeedLimitKph = (ushort)road.speedLimit,
             DirectionKey = DirectionByteCodec.Pack(Cardinal(ports.ExitSide), Cardinal(ports.EntrySide))
         };
     }

@@ -24,11 +24,14 @@ public struct PlaceAccess : IBufferElementData
 [UpdateBefore(typeof(VehicleRetirementSystem))]
 public partial struct RoadJourneySystem : ISystem
 {
+    EntityQuery riders;
+
     [BurstCompile]
     public void OnCreate(ref SystemState state)
     {
         state.RequireForUpdate<PlaceAccess>();
         state.RequireForUpdate<TrafficDemand>();
+        riders = SystemAPI.QueryBuilder().WithAll<VehicleRequester>().Build();
     }
 
     [BurstCompile]
@@ -36,18 +39,62 @@ public partial struct RoadJourneySystem : ISystem
     {
         var places = SystemAPI.GetSingletonBuffer<PlaceAccess>(true).AsNativeArray();
         var end = SystemAPI.GetSingleton<EndFixedStepSimulationEntityCommandBufferSystem.Singleton>();
+        bool loaded = SystemAPI.TryGetSingleton<RoadNetwork>(out var roads) && roads.Graph.IsCreated;
+        if (!loaded)
+        {
+            // A booking may still be waiting at a gate, with no car to retire.
+            // Drop those orders before dispatch resumes so retries cannot duplicate them.
+            var drain = new DrainQueues { Orders = SystemAPI.GetBufferLookup<VehicleOrder>() }
+                .Schedule(state.Dependency);
+            var cancel = new CancelRides().ScheduleParallel(state.Dependency);
+            state.Dependency = Unity.Jobs.JobHandle.CombineDependencies(drain, cancel);
+        }
         var requests = new RequestJob
         {
-            Places = places,
+            Places = places, RoadsLoaded = loaded,
+            Orders = SystemAPI.GetBufferLookup<VehicleOrder>(true),
             Commands = end.CreateCommandBuffer(state.WorldUnmanaged).AsParallelWriter()
         }.ScheduleParallel(state.Dependency);
-        var arrivals = new ArrivalJob
+        if (!loaded || riders.IsEmptyIgnoreFilter)
+        {
+            state.Dependency = requests;
+            return;
+        }
+        var arrival = new ArrivalJob
         {
             Places = places,
+            Trips = SystemAPI.GetComponentLookup<VehicleTrip>(true),
             Journeys = SystemAPI.GetComponentLookup<ResidentJourney>(true),
             Commands = end.CreateCommandBuffer(state.WorldUnmanaged).AsParallelWriter()
-        }.ScheduleParallel(state.Dependency);
+        };
+        var arrivals = riders.CalculateChunkCountWithoutFiltering() <= 2
+            ? arrival.Schedule(riders, state.Dependency) : arrival.ScheduleParallel(riders, state.Dependency);
         state.Dependency = Unity.Jobs.JobHandle.CombineDependencies(requests, arrivals);
+    }
+
+    [BurstCompile, WithAll(typeof(TrafficDemand))]
+    partial struct DrainQueues : IJobEntity
+    {
+        public BufferLookup<VehicleOrder> Orders;
+
+        void Execute(ref DynamicBuffer<DepartureGate> gates)
+        {
+            for (int i = 0; i < gates.Length; ++i)
+            {
+                ref var gate = ref gates.ElementAt(i);
+                if (Orders.TryGetBuffer(gate.Queue, out var queue)) queue.Clear();
+                gate.Head = 0;
+            }
+        }
+    }
+
+    [BurstCompile]
+    partial struct CancelRides : IJobEntity
+    {
+        void Execute(ref ResidentJourney journey)
+        {
+            if (journey.Status == JourneyStatus.InTransit) journey.Status = JourneyStatus.Failed;
+        }
     }
 
     // A request is visible exactly once. Both the enqueue and the acknowledgement play back
@@ -55,6 +102,8 @@ public partial struct RoadJourneySystem : ISystem
     [BurstCompile, WithChangeFilter(typeof(ResidentJourney), typeof(WalkRequest))]
     partial struct RequestJob : IJobEntity
     {
+        public bool RoadsLoaded;
+        [ReadOnly] public BufferLookup<VehicleOrder> Orders;
         [ReadOnly] public NativeArray<PlaceAccess> Places;
         public EntityCommandBuffer.ParallelWriter Commands;
 
@@ -62,6 +111,8 @@ public partial struct RoadJourneySystem : ISystem
         {
             if (journey.Status == JourneyStatus.Idle || journey.Status == JourneyStatus.InTransit ||
                 journey.Status == JourneyStatus.Arrived || journey.Status == JourneyStatus.Failed) return;
+            if (journey.Status != JourneyStatus.Requested &&
+                walk.Status != WalkStatus.Arrived && walk.Status != WalkStatus.Failed) return;
             var result = journey;
             result.Status = JourneyStatus.Failed;
             if (journey.From < Places.Length && journey.To < Places.Length && journey.From != journey.To)
@@ -69,7 +120,8 @@ public partial struct RoadJourneySystem : ISystem
                 var from = Places[journey.From];
                 var to = Places[journey.To];
                 bool direct = (from.WalkMask & (1 << journey.To)) != 0;
-                if (journey.Status == JourneyStatus.Requested && (direct || math.distancesq(from.Door, from.Curb) > 1))
+                if (journey.Status == JourneyStatus.Requested &&
+                    (direct || (RoadsLoaded && math.distancesq(from.Door, from.Curb) > 1)))
                 {
                     result.Status = direct ? JourneyStatus.Walking : JourneyStatus.ToCar;
                     Commands.SetComponent(key, entity, new WalkRequest
@@ -78,16 +130,17 @@ public partial struct RoadJourneySystem : ISystem
                         RouteKey = PlaceAccess.WalkKey(journey.From, direct ? journey.To : PlaceAccess.ToCurb)
                     });
                 }
-                else if (journey.Status != JourneyStatus.Requested &&
-                    walk.Status != WalkStatus.Arrived && walk.Status != WalkStatus.Failed) return;
                 else if (journey.Status == JourneyStatus.Requested ||
                     (journey.Status == JourneyStatus.ToCar && walk.Status == WalkStatus.Arrived))
                 {
-                    Commands.AppendToBuffer(key, from.Queue, new VehicleOrder
+                    if (RoadsLoaded && Orders.HasBuffer(from.Queue))
                     {
-                        Requester = entity, DestinationLane = to.Exit, Bay = to.Curbside ? to.Queue : Entity.Null
-                    });
-                    result.Status = JourneyStatus.InTransit;
+                        Commands.AppendToBuffer(key, from.Queue, new VehicleOrder
+                        {
+                            Requester = entity, DestinationLane = to.Exit, Bay = to.Curbside ? to.Queue : Entity.Null
+                        });
+                        result.Status = JourneyStatus.InTransit;
+                    }
                     Commands.SetComponent(key, entity, default(WalkRequest));
                 }
                 else
@@ -104,15 +157,17 @@ public partial struct RoadJourneySystem : ISystem
     partial struct ArrivalJob : IJobEntity
     {
         [ReadOnly] public NativeArray<PlaceAccess> Places;
+        [ReadOnly] public ComponentLookup<VehicleTrip> Trips;
         [ReadOnly] public ComponentLookup<ResidentJourney> Journeys;
         public EntityCommandBuffer.ParallelWriter Commands;
 
-        void Execute([ChunkIndexInQuery] int key, in VehicleRequester owner, in VehicleTrip trip)
+        void Execute(Entity vehicle, [ChunkIndexInQuery] int key, in VehicleRequester owner)
         {
-            if (trip.Status != TripStatus.Arrived && trip.Status != TripStatus.Unreachable) return;
+            bool alive = Trips.TryGetComponent(vehicle, out var trip);
+            if (alive && trip.Status != TripStatus.Arrived && trip.Status != TripStatus.Unreachable) return;
             if (!Journeys.TryGetComponent(owner.Value, out var journey) || journey.Status != JourneyStatus.InTransit)
                 return;
-            journey.Status = trip.Status == TripStatus.Arrived &&
+            journey.Status = alive && trip.Status == TripStatus.Arrived &&
                 journey.From < Places.Length && journey.To < Places.Length &&
                 Places[journey.From].Entrance == trip.StartLane && Places[journey.To].Exit == trip.DestinationLane
                 ? JourneyStatus.Arrived : JourneyStatus.Failed;

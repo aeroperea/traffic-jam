@@ -8,7 +8,7 @@ public class VehicleCongestionTests
 {
     // Two legal movements from the same approach. The route via 2,4 saves one
     // second in free flow. Both movements have the same destination lane.
-    static BlobAssetReference<RoadGraph> Fork()
+    static BlobAssetReference<RoadGraph> Fork(bool branch = true)
     {
         using var builder = new BlobBuilder(Allocator.Temp);
         ref var graph = ref builder.ConstructRoot<RoadGraph>();
@@ -17,7 +17,7 @@ public class VehicleCongestionTests
             new RoadTile { SpeedLimitKph = 36, Type = RoadAuthoring.RoadType.Intersection });
         builder.Construct(ref graph.Lanes,
             new RoadLane { Length = 20, FirstSuccessor = 0, SuccessorCount = 1 },
-            new RoadLane { Length = 20, FirstSuccessor = 1, SuccessorCount = 2 },
+            new RoadLane { Length = 20, FirstSuccessor = 1, SuccessorCount = (ushort)(branch ? 2 : 1) },
             new RoadLane { Length = 10, FirstSuccessor = 3, SuccessorCount = 1, RoadIndex = 1 },
             new RoadLane { Length = 20, FirstSuccessor = 4, SuccessorCount = 1, RoadIndex = 1 },
             new RoadLane { Length = 20, FirstSuccessor = 5, SuccessorCount = 1 },
@@ -35,6 +35,44 @@ public class VehicleCongestionTests
         Assert.AreEqual(detour ? 3 : 2, route[2].LaneId);
         Assert.AreEqual(detour ? 5 : 4, route[3].LaneId);
         Assert.AreEqual(6, route[4].LaneId);
+    }
+
+    [Test]
+    public void ReplacingAnEqualSizeGraphEnablesAndResetsTheForecastImmediately()
+    {
+        using var single = Fork(false);
+        using var fork = Fork();
+        using var world = new World("Forecast snapshots");
+        world.SetTime(new TimeData(0.01, 0.01f));
+        var em = world.EntityManager;
+        var system = world.CreateSystem<VehicleRoutingSystem>();
+        var network = em.CreateEntity(typeof(RoadNetwork));
+        var car = em.CreateEntity(typeof(VehicleTrip), typeof(VehicleState),
+            typeof(NeedsVehicleRoute), typeof(RouteLane));
+        var archetype = em.CreateArchetype(typeof(VehicleTrip), typeof(VehicleState));
+        using var queue = em.CreateEntity(archetype, 384, Allocator.Temp);
+        for (int i = 0; i < queue.Length; ++i)
+        {
+            em.SetComponentData(queue[i], new VehicleTrip { Status = TripStatus.Driving });
+            em.SetComponentData(queue[i], new VehicleState
+            {
+                LaneId = i == 0 ? -1 : i == 1 ? 99 : 4, Speed = 3.5f
+            });
+        }
+        void Request(BlobAssetReference<RoadGraph> roads, bool detour)
+        {
+            em.SetComponentData(network, new RoadNetwork { Graph = roads });
+            em.SetComponentData(car, new VehicleTrip { DestinationLane = 6 });
+            em.SetComponentEnabled<NeedsVehicleRoute>(car, true);
+            system.Update(world.Unmanaged);
+            em.CompleteAllTrackedJobs();
+            Check(em.GetBuffer<RouteLane>(car), detour);
+        }
+        Request(single, false);
+        Request(fork, true);
+        Request(single, false);
+        em.DestroyEntity(queue);
+        Request(fork, false);
     }
 
     [Test]

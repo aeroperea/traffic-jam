@@ -108,6 +108,36 @@ public class VehicleMovementTests
     }
 
     [Test]
+    public void NonFiniteOrZeroTimeCannotAdvanceAcrossALaneSeam()
+    {
+        Step(8, float.NaN);
+        Step(15, 0f);
+        Assert.AreEqual(0f, vehicle.Distance);
+        Assert.AreEqual(0f, vehicle.Speed);
+        Assert.AreEqual(0, vehicle.RouteIndex);
+    }
+
+    [TestCase(0, 0, 1)]
+    [TestCase(1, 0, 0)]
+    [TestCase(-1, 0, 0)]
+    [TestCase(0, 0, -1)]
+    [TestCase(1, 1, 2)]
+    public void TwoSampleHeadingsPreserveForwardAndDistance(int x, int y, int z)
+    {
+        Assert.AreEqual(24, Unity.Collections.LowLevel.Unsafe.UnsafeUtility.SizeOf<RoadLane>());
+        var direction = math.normalize(new float3(x, y, z));
+        using var builder = new BlobBuilder(Allocator.Temp);
+        ref var root = ref builder.ConstructRoot<RoadGraph>();
+        builder.Construct(ref root.Lanes, new RoadLane { SampleCount = 2, Length = 10 });
+        builder.Construct(ref root.Samples, new RoadSample(),
+            new RoadSample { Position = direction * 10, Distance = 10 });
+        using var road = builder.CreateBlobAssetReference<RoadGraph>(Allocator.Temp);
+        VehiclePose.Sample(ref road.Value, 0, 3, out var position, out var rotation);
+        Assert.Less(math.distance(direction * 3, position), 1e-5f);
+        Assert.Less(math.distance(direction, math.forward(rotation)), 1e-5f);
+    }
+
+    [Test]
     public void ProviderIntegratesAccelerationCruiseAndBraking()
     {
         var move = KinematicMovementSystem.Propose(0, 4, 2, 4, 3);

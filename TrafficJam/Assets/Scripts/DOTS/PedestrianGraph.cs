@@ -29,6 +29,7 @@ public struct PedestrianState : IComponentData
     public float Distance, Speed;
     public bool Crossing;
     public bool Arrived;
+    internal bool Oriented; // Heading is constant within a straight segment.
     public int RouteIndex;
 }
 
@@ -52,6 +53,18 @@ public struct WalkEndpoints : IComponentData
 public struct WalkRouteCache : IComponentData
 {
     public BlobAssetReference<WalkRoutes> Routes;
+
+    // Access the singleton and its change version together. Walkers never
+    // retain a blob reference across ticks or reuse a key from another bake.
+    internal static WalkRouteCache Read(Entity owner, in EntityStorageInfoLookup storage,
+        ComponentTypeHandle<WalkRouteCache> type, out uint version)
+    {
+        version = 0;
+        if (owner == Entity.Null) return default;
+        var info = storage[owner];
+        version = info.Chunk.GetChangeVersion(ref type);
+        return info.Chunk.GetNativeArray(ref type)[info.IndexInChunk];
+    }
 }
 
 public struct WalkRoutes
@@ -67,9 +80,12 @@ public struct WalkPath
     public float Distance;
 }
 
-public struct WalkPassenger : IComponentData
+// Survives external destruction until the walking service can close the booking.
+public struct WalkPassenger : ICleanupComponentData
 {
     public Entity Resident;
+    internal uint CacheVersion;
+    public ushort RouteKey;
 }
 
 [InternalBufferCapacity(6)]
