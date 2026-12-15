@@ -22,7 +22,7 @@ public static class ISystemTemplateMenu
         string path = Path.Combine(targetDirectory, DefaultFileName + ".cs");
 
         ProjectWindowUtil.StartNameEditingIfProjectWindowExists(
-            0,
+            EntityId.None,
             ScriptableObject.CreateInstance<CreateISystemScriptAction>(),
             path,
             null,
@@ -32,9 +32,9 @@ public static class ISystemTemplateMenu
 }
 
 // Handles file creation after user enters script name
-class CreateISystemScriptAction : UnityEditor.ProjectWindowCallback.EndNameEditAction
+class CreateISystemScriptAction : UnityEditor.ProjectWindowCallback.AssetCreationEndAction
 {
-    public override void Action(int instanceId, string path, string templatePath)
+    public override void Action(EntityId instanceId, string path, string templatePath)
     {
         string scriptName = Path.GetFileNameWithoutExtension(path);
 

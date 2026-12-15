@@ -22,7 +22,7 @@ public static class AuthoringBaker
         string path = Path.Combine(targetDirectory, DefaultFileName + ".cs");
 
         ProjectWindowUtil.StartNameEditingIfProjectWindowExists(
-            0,
+            EntityId.None,
             ScriptableObject.CreateInstance<CreateBakerScriptAction>(),
             path,
             null,
@@ -32,9 +32,9 @@ public static class AuthoringBaker
 }
 
 // This handles the file creation after the user enters the script name
-class CreateBakerScriptAction : UnityEditor.ProjectWindowCallback.EndNameEditAction
+class CreateBakerScriptAction : UnityEditor.ProjectWindowCallback.AssetCreationEndAction
 {
-    public override void Action(int instanceId, string path, string templatePath)
+    public override void Action(EntityId instanceId, string path, string templatePath)
     {
         string generatedScriptName = Path.GetFileNameWithoutExtension(path);
 

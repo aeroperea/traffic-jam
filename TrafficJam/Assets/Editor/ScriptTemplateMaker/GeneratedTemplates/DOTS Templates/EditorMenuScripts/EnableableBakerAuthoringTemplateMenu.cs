@@ -28,7 +28,7 @@ public static class EnableableBakerAuthoringTemplateMenu
         string path = Path.Combine(targetDirectory, DefaultFileName + ".cs");
 
         ProjectWindowUtil.StartNameEditingIfProjectWindowExists(
-            0,
+            EntityId.None,
             ScriptableObject.CreateInstance<CreateScriptAction>(),
             path,
             null,
@@ -36,9 +36,9 @@ public static class EnableableBakerAuthoringTemplateMenu
         );
     }
     
-    class CreateScriptAction : UnityEditor.ProjectWindowCallback.EndNameEditAction
+    class CreateScriptAction : UnityEditor.ProjectWindowCallback.AssetCreationEndAction
     {
-        public override void Action(int instanceId, string path, string templatePath)
+        public override void Action(EntityId instanceId, string path, string templatePath)
         {
             string scriptName = Path.GetFileNameWithoutExtension(path);
             
