@@ -641,6 +641,11 @@ public class RoadNetworkTests
         int insideRights = 0, stoppedInside = 0, waitingForWalk = 0;
         bool checkedDriver = false, checkedWage = false, checkedLeft = false;
         var heads = new Dictionary<int, float>();
+        var leaders = new Entity[graph.Value.Lanes.Length];
+        var yieldingRights = new HashSet<int>();
+        var queueCauses = new int[16];
+        int walkHeads = 0, walkFollowers = 0, rollingAhead = 0, behindTurn = 0;
+        int openBeside = 0, delayedMerge = 0;
         var stalledLaps = new List<string>();
         int queued = 0, admitted = 0, sweepBusy = 0, sweepEmpty = 0, exitBusy = 0, junctionBusy = 0, empty = 0;
         var innerThrough = new HashSet<uint>();
@@ -664,13 +669,8 @@ public class RoadNetworkTests
             for (int frame = 0; frame < fleetFrames; ++frame)
             {
                 yield return null;
-                if (frame >= mixFrames && frame % 8 == 0)
-                {
-                    // Allow another simulated minute for the second lap in denser traffic.
-                    laps = 0;
-                    foreach (var car in loopExits) if (!em.Exists(car)) ++laps;
-                    if (laps >= 2) break;
-                }
+                // Always sample six minutes. Ending at lap two makes the
+                // denominator depend on the very traffic we are measuring.
                 byRoad.Clear();
                 active.Clear();
                 queue.Clear();
@@ -743,18 +743,33 @@ public class RoadNetworkTests
                             $"visits {visits.Count}, walks from parking {parkedWalks.Count}, outbound {throughTrips.Count}");
                 }
                 heads.Clear();
+                yieldingRights.Clear();
                 foreach (var entity in vehicles)
                 {
                     var car = em.GetComponentData<VehicleState>(entity);
+                    // A right turn in the bend still owns the curb approach. A
+                    // waiting right yields only for WALK, unlike a staged left.
+                    var segment = graph.Value.Lanes[car.LaneId];
+                    if (car.Speed <= 0.25f && car.RouteIndex > 0 && byRoad.TryGetValue(segment.RoadIndex, out var light) &&
+                        light.IsWaitingTurn(em.GetComponentData<VehicleTrip>(entity).Id) &&
+                        DirectionByteCodec.TryUnpack(segment.DirectionKey, out var dest, out var origin) &&
+                        ((int)dest - (int)origin + 4) % 4 == 3)
+                        yieldingRights.Add(em.GetBuffer<RouteLane>(entity, true)[car.RouteIndex - 1].LaneId);
                     if (!heads.TryGetValue(car.LaneId, out float end) || car.Distance > end)
+                    {
                         heads[car.LaneId] = car.Distance;
+                        leaders[car.LaneId] = entity;
+                    }
                     // The inner lane and turn pocket have distinct IDs even
                     // on the shared approach. Count the physical queue head.
                     int sibling = graph.Value.Sibling(car.LaneId);
                     if (sibling >= 0 && graph.Value.SharesEntry(car.LaneId, sibling,
                             car.Distance - em.GetComponentData<VehicleSize>(entity).Length * 0.5f) &&
                         (!heads.TryGetValue(sibling, out float shared) || car.Distance > shared))
+                    {
                         heads[sibling] = car.Distance;
+                        leaders[sibling] = entity;
+                    }
                 }
                 foreach (var entity in vehicles)
                 {
@@ -918,6 +933,38 @@ public class RoadNetworkTests
                                     if (state.Speed <= 0.25f)
                                     {
                                         ++stoppedOnGreen;
+                                        // Trace a stopped follower to its physical lane head. Do
+                                        // not discount unrelated walkers or a moving queue head.
+                                        var lead = leaders[state.LaneId];
+                                        var front = em.GetComponentData<VehicleState>(lead);
+                                        bool follower = lead != entity;
+                                        int adjacent = graph.Value.OtherLane(state.LaneId);
+                                        if (follower && adjacent >= 0 && !heads.ContainsKey(adjacent)) ++openBeside;
+                                        var plan = em.GetBuffer<RouteLane>(lead, true);
+                                        if (front.Speed > 0.25f || front.RouteIndex + 1 >= plan.Length) ++rollingAhead;
+                                        else
+                                        {
+                                            var link = graph.Value.Lanes[plan[front.RouteIndex + 1].LaneId];
+                                            if (link.RoadIndex == next.RoadIndex &&
+                                                DirectionByteCodec.TryUnpack(link.DirectionKey, out var heading, out var side))
+                                            {
+                                                int turn = ((int)heading - (int)side + 4) % 4;
+                                                if (turn != 2) ++behindTurn;
+                                                var cause = signal.HasGrant(em.GetComponentData<VehicleTrip>(lead).Id)
+                                                    ? ThroughHold.None : turn == 1 ? signal.LeftHoldFor(side) :
+                                                    signal.HoldFor(side, front.LaneId > graph.Value.OtherLane(front.LaneId));
+                                                ++queueCauses[(int)cause];
+                                                if (cause == ThroughHold.Crossing ||
+                                                    cause == ThroughHold.PreviousTurn && yieldingRights.Contains(front.LaneId))
+                                                {
+                                                    if (follower) ++walkFollowers;
+                                                    else ++walkHeads;
+                                                }
+                                                if (cause == ThroughHold.MergeGap && front.RouteIndex + 2 < plan.Length &&
+                                                    graph.Value.Crossover(plan[front.RouteIndex + 2].LaneId).x < 0)
+                                                    ++delayedMerge;
+                                            }
+                                        }
                                         int exit = route[state.RouteIndex + 2].LaneId;
                                         int2 sweep = graph.Value.Crossover(exit);
                                         if (heads[state.LaneId] <= state.Distance && !signal.HasGrant(trip.Id))
@@ -1047,6 +1094,13 @@ public class RoadNetworkTests
         for (int i = 0; i < holds.Length; ++i)
             if (holds[i] > 0) causes.Add($"{(ThroughHold)i} {holds[i]}/{atLine[i]}");
         Debug.Log("CITY HOLDS (head / at line) " + string.Join(", ", causes));
+        causes.Clear();
+        for (int i = 0; i < queueCauses.Length; ++i)
+            if (queueCauses[i] > 0) causes.Add($"{(ThroughHold)i} {queueCauses[i]}");
+        int pedestrianDelays = walkHeads + walkFollowers;
+        Debug.Log($"CITY THROUGH excluding pedestrian holds {stoppedOnGreen - pedestrianDelays}/{greenThrough - pedestrianDelays}, " +
+            $"walk heads {walkHeads}, walk followers {walkFollowers}, discharging {rollingAhead}, behind turns {behindTurn}, " +
+            $"empty beside follower {openBeside}, behind another merge {delayedMerge}. Causes including followers {string.Join(", ", causes)}.");
         causes.Clear();
         for (int i = 0; i < rightHolds.Length; ++i)
             if (rightHolds[i] > 0) causes.Add($"{(ThroughHold)i} {rightHolds[i]}");

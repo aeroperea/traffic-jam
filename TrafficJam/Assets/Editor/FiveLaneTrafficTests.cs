@@ -424,6 +424,35 @@ public class FiveLaneTrafficTests
     }
 
     [Test]
+    public void StraightFollowerUsesLeaderSpeedWithoutBorrowingBumperSpace()
+    {
+        Build();
+        var follower = Add(1, 10, 0, 5, 9);
+        var lead = Add(2, 20, 0, 5, 9);
+        Step();
+        var stopped = em.GetComponentData<VehicleMotionLimit>(follower);
+        em.SetComponentData(lead, new VehicleState { LaneId = 0, Distance = 20, Speed = 8 });
+        Step();
+        var rolling = em.GetComponentData<VehicleMotionLimit>(follower);
+        Assert.AreEqual(4.2f, stopped.MaxAdvance, 0.001f);
+        Assert.AreEqual(stopped.MaxAdvance, rolling.MaxAdvance);
+        Assert.Greater(rolling.TargetSpeed, stopped.TargetSpeed);
+    }
+
+    [Test]
+    public void LeftStillOnStraightLeadInRechecksNewlyReadyOncomingQueue()
+    {
+        Build(opposing: true);
+        var left = Add(1, 28, 4, 8, 21);
+        Assert.False(Step().IsWaitingTurn(1));
+        em.SetComponentData(left, new VehicleState { LaneId = 8, RouteIndex = 1, Distance = 2, Speed = 4 });
+        Add(2, 28, 1, 6, 11);
+        var signal = Step();
+        Assert.IsTrue(signal.HasGrant(2) && signal.IsWaitingTurn(1));
+        Assert.AreEqual(4.7f, em.GetComponentData<VehicleMotionLimit>(left).MaxAdvance, 0.001f);
+    }
+
+    [Test]
     public void OlderLeftTurnWaitsInsideUntilOpposingThroughTrafficClears()
     {
         Build(opposing: true);
@@ -648,6 +677,26 @@ public class FiveLaneTrafficTests
         em.SetComponentData(second, new VehicleState { LaneId = 6, RouteIndex = 1, Distance = 26 });
         Step();
         Assert.LessOrEqual(em.GetComponentData<VehicleMotionLimit>(second).MaxAdvance, 1.201f);
+    }
+
+    [TestCase(9, 11)]
+    [TestCase(11, 9)]
+    public void FollowingStraightReservesOnlyItsOwnRankBehindAWeave(int exit, int opposite)
+    {
+        Build();
+        var leader = Add(1, 28, 0, 5, 13, 17);
+        em.SetComponentData(leader, new VehicleState { LaneId = 5, Distance = 14, RouteIndex = 1 });
+        if (exit == 9) Add(2, 28, 0, 5, 9, 15);
+        else Add(2, 28, 2, 6, 11, 17);
+        // Room for only the weaving leader in the other lane.
+        var obstacle = Add(3, 12, opposite);
+        Assert.IsTrue(Step().HasGrant(2));
+        em.SetComponentData(obstacle, new VehicleState { LaneId = opposite, Distance = 8 });
+        Assert.IsFalse(Step().HasGrant(2), "Never sacrifice the leader's sweep space.");
+        var route = em.GetBuffer<RouteLane>(obstacle);
+        route[0] = new RouteLane { LaneId = exit };
+        em.SetComponentData(obstacle, new VehicleState { LaneId = exit, Distance = 12 });
+        Assert.IsFalse(Step().HasGrant(2), "Both cars need room in the follower's lane.");
     }
 
     [TestCase(9, 25f)]

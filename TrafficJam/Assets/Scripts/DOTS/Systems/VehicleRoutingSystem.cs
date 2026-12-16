@@ -98,7 +98,8 @@ public partial struct VehicleRoutingSystem : ISystem
                 math.max(1, signals.CalculateEntityCountWithoutFiltering() * JunctionSignal.MaxGrants), allocator);
             var protectedTrips = new CaptureGrants { Granted = grants.AsParallelWriter() }
                 .ScheduleParallel(signals, state.Dependency);
-            var observations = new SampleQueues { Queues = queues, Graph = graph }
+            var observations = new SampleQueues
+                { Queues = queues, Graph = graph, Routes = SystemAPI.GetBufferLookup<RouteLane>(true) }
                 .ScheduleParallel(vehicles, state.Dependency);
             var forecast = new UpdateDelays { Queues = queues, Graph = graph, Delays = delaySeconds, Reset = reset }
                 .Schedule(delaySeconds.Length, 64, observations);

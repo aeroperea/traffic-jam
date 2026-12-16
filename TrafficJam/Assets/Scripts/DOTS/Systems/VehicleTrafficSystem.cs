@@ -45,7 +45,7 @@ public partial struct VehicleTrafficSystem : ISystem
     struct Occupant
     {
         public uint TripId;
-        public float Distance, HalfLength;
+        public float Distance, HalfLength, Speed;
     }
 
     enum ApproachPhase : byte { Approaching, AtLine, StoppedOnRed, Entering, Inside }
@@ -258,7 +258,10 @@ public partial struct VehicleTrafficSystem : ISystem
             // A live rebake can shorten a lane before progress consumes the seam.
             float length = graph.Lanes[car.LaneId].Length;
             int cell = Bins.Cell(math.min(car.Distance, length));
-            var occupant = new Occupant { TripId = trip.Id, Distance = car.Distance, HalfLength = half };
+            var occupant = new Occupant
+            {
+                TripId = trip.Id, Distance = car.Distance, HalfLength = half, Speed = car.Speed
+            };
             Lanes.Add(Bins.Key(car.LaneId, cell), occupant);
             // Project onto the other rank only in the shared part of a fork.
             int sibling = graph.Sibling(car.LaneId);
@@ -470,6 +473,12 @@ public partial struct VehicleTrafficSystem : ISystem
                 entering |= car.Phase == ApproachPhase.Entering;
                 if (car.TripId == signal.RightOnRedTripId) redTurn = car.TripId;
                 car.Waiting = signal.IsWaitingTurn(car.TripId);
+                // The first 6.75 m of the left path are straight. A temporary
+                // gap when the opposing exit was full must not confer priority
+                // until this car actually starts its turn. Recheck before
+                // bending, leaving a tick of clearance at the yield point.
+                if (car.Movement == 1 && (car.Phase == ApproachPhase.Entering ||
+                    car.Distance < LeftHold - 0.1f)) car.Waiting = true;
                 Insert(ref active, car);
             }
             signal.Advance(DeltaTime, Settings, entering, active.Length != 0);
@@ -931,8 +940,13 @@ public partial struct VehicleTrafficSystem : ISystem
                 float room = car.Body + Settings.MinGap + reserved;
                 if (crossing.x >= 0)
                 {
-                    var block = MergeBlock(crossing.x, room);
-                    if (block == ThroughHold.None) block = MergeBlock(crossing.y, room);
+                    // A weaving leader still needs BOTH lanes. A straight
+                    // follower adds its body and gap only to its own lane.
+                    // Keep all prior reservations, including the sweep margin.
+                    bool follows = shared >= 0 && car.Movement == 2;
+                    var block = MergeBlock(crossing.x, follows && car.Exit == crossing.y ? reserved : room);
+                    if (block == ThroughHold.None)
+                        block = MergeBlock(crossing.y, follows && car.Exit == crossing.x ? reserved : room);
                     if (block != ThroughHold.None) return block;
                 }
             }
@@ -991,6 +1005,7 @@ public partial struct VehicleTrafficSystem : ISystem
             float speed = math.max(car.Speed, Settings.CruiseSpeed);
             float horizon = speed * DeltaTime + speed * speed / (2f * brake) + gap + Settings.VehicleLength * 0.5f;
             float maxAdvance = float.PositiveInfinity;
+            float leaderSpeed = 0f;
 
             // Measure every obstacle from our centre, even across a lane boundary.
             float offset = -car.Distance;
@@ -1001,7 +1016,7 @@ public partial struct VehicleTrafficSystem : ISystem
                 maxAdvance = current.Length - car.Distance - gap - reach * 0.5f;
                 if ((uint)change.TargetLane >= (uint)graph.Lanes.Length) return;
                 maxAdvance = LeaderLimit(change.TargetLane, graph.Lanes[change.TargetLane].Length,
-                    offset, gap, trip.Id, car.Distance, maxAdvance);
+                    offset, gap, trip.Id, car.Distance, maxAdvance, ref leaderSpeed);
             }
             for (int i = car.RouteIndex; i < route.Length && offset <= horizon; ++i)
             {
@@ -1077,19 +1092,32 @@ public partial struct VehicleTrafficSystem : ISystem
                 int2 swept = graph.Crossover(lane);
                 if (swept.x >= 0)
                 {
-                    maxAdvance = LeaderLimit(swept.x, segment.Length, offset, gap + 1f, trip.Id, car.Distance, maxAdvance);
-                    maxAdvance = LeaderLimit(swept.y, segment.Length, offset, gap + 1f, trip.Id, car.Distance, maxAdvance);
+                    maxAdvance = LeaderLimit(swept.x, segment.Length, offset, gap + 1f, trip.Id, car.Distance, maxAdvance, ref leaderSpeed);
+                    maxAdvance = LeaderLimit(swept.y, segment.Length, offset, gap + 1f, trip.Id, car.Distance, maxAdvance, ref leaderSpeed);
                 }
-                maxAdvance = LeaderLimit(lane, segment.Length, offset, gap, trip.Id, car.Distance, maxAdvance);
+                maxAdvance = LeaderLimit(lane, segment.Length, offset, gap, trip.Id, car.Distance, maxAdvance, ref leaderSpeed);
                 if (maxAdvance < float.PositiveInfinity) break;
                 offset += segment.Length;
             }
             limit.MaxAdvance = math.max(0, maxAdvance);
             float safeSpeedSquared = 2f * brake * limit.MaxAdvance;
+            // A moving leader is not a wall. Use half its stopping distance
+            // for the cruise target only. Keep the present bumper gap as a
+            // hard limit even if the leader stops instantly. Do not borrow
+            // space from a junction, sweep or mandatory stop.
+            if (graph.FiveLane && leaderSpeed > 0f && limit.MaxAdvance > 0f &&
+                !Junction(ref graph, car.LaneId) &&
+                graph.Crossover(car.LaneId).x < 0)
+            {
+                float toLine = math.max(0f, current.Length - car.Distance - half);
+                safeSpeedSquared += math.min(0.5f * leaderSpeed * leaderSpeed,
+                    2f * brake * math.max(0f, toLine - limit.MaxAdvance));
+            }
             limit.TargetSpeed = safeSpeedSquared < target * target ? math.sqrt(safeSpeedSquared) : target;
         }
 
-        float LeaderLimit(int lane, float length, float offset, float gap, uint trip, float distance, float maxAdvance)
+        float LeaderLimit(int lane, float length, float offset, float gap, uint trip, float distance, float maxAdvance,
+            ref float leaderSpeed)
         {
             int lastBin = Bins.Cell(length);
             for (int cell = math.min(lastBin, Bins.Cell(-offset)); cell <= lastBin; ++cell)
@@ -1099,8 +1127,14 @@ public partial struct VehicleTrafficSystem : ISystem
                     float ahead = offset + other.Distance;
                     // Skip our own snapshot on repeated lanes. A recycled ID alone
                     // should not make a distinct leader disappear from the queue.
-                    if (ahead >= 0 && (other.TripId != trip || other.Distance != distance))
-                        maxAdvance = math.min(maxAdvance, ahead - gap - other.HalfLength);
+                    if (ahead < 0 || other.TripId == trip && other.Distance == distance) continue;
+                    float room = ahead - gap - other.HalfLength;
+                    if (room < maxAdvance)
+                    {
+                        maxAdvance = room;
+                        leaderSpeed = other.Speed;
+                    }
+                    else if (room == maxAdvance) leaderSpeed = math.min(leaderSpeed, other.Speed);
                 }
                 // The baker records the longest vehicle in the fleet. A truck
                 // in the next bin can still project its rear into this bin.

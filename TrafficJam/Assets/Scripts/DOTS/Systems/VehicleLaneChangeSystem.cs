@@ -74,6 +74,27 @@ static class LaneChangePath
     static bool MatchPass(ref RoadGraph graph, DynamicBuffer<RouteLane> route, int index, int target, bool write)
     {
         if ((uint)index >= (uint)route.Length || index + 2 >= route.Length) return false;
+        int source = route[index].LaneId, original = route[index + 1].LaneId;
+        // On a multi-tile block use the parallel lane one tile earlier.
+        // Accept only an aligned run with a verified return to the same suffix.
+        if ((uint)original < (uint)graph.Lanes.Length && graph.OtherLane(original) >= 0 &&
+            !graph.IsPocket(original) && !graph.IsPocket(source) && !graph.IsPocket(target) &&
+            graph.OtherLane(source) == target)
+        {
+            int parallel = graph.OtherLane(original);
+            if (graph.IsPocket(parallel) || !Connects(ref graph, target, parallel) ||
+                graph.Roads[graph.Lanes[target].RoadIndex].Closed(graph.Lanes[target]) ||
+                graph.Roads[graph.Lanes[parallel].RoadIndex].Closed(graph.Lanes[parallel])) return false;
+            if (!MatchThrough(ref graph, route, index + 1, parallel, write)) return false;
+            if (write) route[index + 1] = new RouteLane { LaneId = parallel };
+            return true;
+        }
+        return MatchThrough(ref graph, route, index, target, write);
+    }
+
+    static bool MatchThrough(ref RoadGraph graph, DynamicBuffer<RouteLane> route, int index, int target, bool write)
+    {
+        if (index + 2 >= route.Length) return false;
         int source = route[index].LaneId, original = route[index + 1].LaneId, exit = route[index + 2].LaneId;
         if ((uint)target >= (uint)graph.Lanes.Length || graph.OtherLane(source) != target ||
             graph.IsPocket(source) || graph.Roads[graph.Lanes[target].RoadIndex].Closed(graph.Lanes[target]) ||
@@ -367,12 +388,16 @@ public partial struct VehicleLaneChangeSystem : ISystem
             // Fit the entire sweep even if every leader brakes this tick.
             // The end mark must be reachable before the traffic seam cap.
             float required = VehicleLaneChange.SweepDistance(size.Length) + 0.25f;
-            if (lane.Length - car.Distance < margin + reach + required ||
-                LaneChangePath.Turn(ref graph, route[car.RouteIndex + 1].LaneId) != 2) return;
+            if (lane.Length - car.Distance < margin + reach + required) return;
+
+            int next = route[car.RouteIndex + 1].LaneId;
+            int junction = car.RouteIndex + (graph.OtherLane(next) >= 0 ? 2 : 1);
+            if (junction + 1 >= route.Length || LaneChangePath.Turn(ref graph, route[junction].LaneId) != 2) return;
 
             int pocket = graph.Sibling(target);
             int fork = graph.Sibling(source);
-            bool avoidMerge = graph.Crossover(route[car.RouteIndex + 2].LaneId).x >= 0;
+            int exit = route[junction + 1].LaneId;
+            bool avoidMerge = graph.Crossover(exit).x >= 0;
             float nearest = float.PositiveInfinity;
             float targetLead = float.PositiveInfinity;
             float horizon = 0f;
@@ -390,7 +415,8 @@ public partial struct VehicleLaneChangeSystem : ISystem
                     float closing = car.Speed - other.Speed;
                     blocked = other.Speed < 3f || other.TurningRight && closing > 0.5f && gap <= 3f * closing;
                 }
-                if (other.Lane != target && other.Lane != pocket) continue;
+                if (other.Lane != target && (other.Lane != pocket ||
+                    !graph.SharesEntry(pocket, target, other.Distance - other.HalfLength))) continue;
                 if (lead >= 0f && other.Speed < 3f) targetLead = math.min(targetLead, lead);
                 float approach = lead >= 0f ? car.Speed - other.Speed : other.Speed - car.Speed;
                 float clearance = lead >= 0f ? required : 0f;
@@ -402,9 +428,36 @@ public partial struct VehicleLaneChangeSystem : ISystem
                         (car.Speed + math.sqrt(car.Speed * car.Speed + 2f * math.max(0.1f, Settings.Acceleration) * required)));
                 if (gap < approach * horizon) return;
             }
+            // Look across the next tile boundary before the queue leaves too
+            // little run-up to steer. Do not choose a longer queue instead.
+            if (junction == car.RouteIndex + 2)
+            {
+                int adjacent = graph.OtherLane(next);
+                foreach (var other in Positions.GetValuesForKey(graph.Lanes[next].RoadIndex))
+                {
+                    if (other.Distance < 0f || other.Speed >= 3f) continue;
+                    float lead = lane.Length - car.Distance + other.Distance;
+                    if (other.Lane == adjacent) targetLead = math.min(targetLead, lead);
+                    if (other.Lane == next && lead < nearest)
+                    {
+                        nearest = lead;
+                        blocked = true;
+                    }
+                }
+            }
             if ((!blocked && !avoidMerge) || targetLead < nearest + Settings.MinGap ||
                 HasPickup(target) || (pocket >= 0 && HasPickup(pocket)) ||
                 !LaneChangePath.Match(ref graph, route, car.RouteIndex, target)) return;
+            // A pass that would immediately weave back into a stopped queue
+            // holds both exit lanes. Stay put until there is room to return.
+            if (!avoidMerge)
+            {
+                int beside = graph.OtherLane(exit);
+                foreach (var other in Positions.GetValuesForKey(graph.Lanes[exit].RoadIndex))
+                    if ((other.Lane == exit || other.Lane == beside) && other.Speed < 3f &&
+                        other.Distance >= 0f && other.Distance - other.HalfLength < size.Length + Settings.MinGap + 1f)
+                        return;
+            }
             Proposals.Add(lane.RoadIndex, new Proposal { Trip = trip, Target = target });
         }
 

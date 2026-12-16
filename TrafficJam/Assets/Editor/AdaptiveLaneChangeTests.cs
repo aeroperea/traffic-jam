@@ -272,6 +272,27 @@ public class AdaptiveLaneChangeTests
     }
 
     [Test]
+    public void PassBeginsOneTileBeforeQueueAndKeepsLegalThroughRoute()
+    {
+        em.DestroyEntity(car);
+        int prior = graph.Value.ClockwiseLoop[11];
+        int target = graph.Value.OtherLane(prior);
+        car = Add(1, 9, 8, prior, curb, through, exit, destination);
+        plan.Update(world.Unmanaged);
+        Assert.AreEqual(target, em.GetComponentData<VehicleLaneChange>(car).TargetLane);
+        Move(7);
+        var path = em.GetBuffer<RouteLane>(car);
+        Assert.AreEqual(target, path[1].LaneId);
+        Assert.AreEqual(inner, path[2].LaneId);
+        Assert.AreEqual(destination, path[path.Length - 1].LaneId);
+        for (int i = 1; i < path.Length - 1; ++i)
+        {
+            int next = path[i + 1].LaneId;
+            Assert.AreEqual(next, Next(path[i].LaneId, id => id == next));
+        }
+    }
+
+    [Test]
     public void DetectsARightTurnAlreadyWaitingBeyondTheStopLine()
     {
         em.SetComponentData(leader, new VehicleState

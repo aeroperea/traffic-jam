@@ -15,18 +15,38 @@ public partial struct VehicleRoutingSystem
         // Fixed length for this sample. The only writes are atomic integer sums.
         [NativeDisableParallelForRestriction] public NativeList<int> Queues;
         [ReadOnly] public BlobAssetReference<RoadGraph> Graph;
+        [ReadOnly] public BufferLookup<RouteLane> Routes;
 
-        void Execute(in VehicleTrip trip, in VehicleState car)
+        void Execute(Entity entity, in VehicleTrip trip, in VehicleState car)
         {
-            if (trip.Status != TripStatus.Driving || car.Speed >= 4f ||
+            if (trip.Status != TripStatus.Driving ||
                 (uint)car.LaneId >= (uint)Queues.Length) return;
+            ref var graph = ref Graph.Value;
+            // Include vehicles already traversing the box in the receiving
+            // lane's forecast. Otherwise an empty exit attracts another
+            // platoon until its first car reaches the far side.
+            if (graph.FiveLane && graph.Roads[graph.Lanes[car.LaneId].RoadIndex].Type == RoadAuthoring.RoadType.Intersection &&
+                Routes.TryGetBuffer(entity, out var path) && (uint)(car.RouteIndex + 1) < (uint)path.Length)
+            {
+                int exit = path[car.RouteIndex + 1].LaneId;
+                if ((uint)exit < (uint)Queues.Length)
+                {
+                    int2 lanes = graph.Crossover(exit);
+                    if (lanes.x < 0) Interlocked.Add(ref Queues.ElementAt(exit), 6);
+                    else
+                    {
+                        Interlocked.Add(ref Queues.ElementAt(lanes.x), 6);
+                        Interlocked.Add(ref Queues.ElementAt(lanes.y), 6);
+                    }
+                }
+            }
+            if (car.Speed >= 4f) return;
             // Estimate a two-second discharge headway at rest, tapering to zero at 4 m/s.
             // Quarter-second units keep sums independent of worker ordering.
             int quarters = (int)math.round(8f * math.saturate(1f - car.Speed * 0.25f));
             if (quarters <= 0) return;
             int id = car.LaneId;
             Interlocked.Add(ref Queues.ElementAt(id), quarters);
-            ref var graph = ref Graph.Value;
             if (!graph.FiveLane) return;
             // Charge both ranks while the car straddles them. A left
             // queue only slows through traffic behind the shared taper.
@@ -57,7 +77,10 @@ public partial struct VehicleRoutingSystem
             // slower queue once, including vehicles already in the sweep.
             int2 pair = Graph.Value.Crossover(lane);
             if (pair.x >= 0 && pair.y >= 0)
-                observed = math.max(Queues[pair.x], Queues[pair.y]) * 0.25f;
+            {
+                int a = Queues[pair.x], b = Queues[pair.y];
+                observed = math.max(a, b) * 0.25f + math.min(a, b) * 0.125f;
+            }
             // Near the back of a 30 m block (three or more stopped cars)
             // another arrival risks missing the next green. Discount that
             // risk continuously as the queue moves, without a hard reroute.
@@ -114,9 +137,8 @@ public partial struct VehicleRoutingSystem
                 int anchor = car.RouteIndex;
                 if (car.Speed == 0f && graph.FiveLane)
                 {
-                    // At the line, keep the exact movement. Reconsider only
-                    // the route after it if a backed-up lane blocks a planned
-                    // weave. One sixteenth per sample, no per-car timers.
+                    // A queued car can reconsider a blocked exit before it
+                    // commits. One sixteenth per sample, no per-car timers.
                     if (((trip.Id ^ Cohort) & 15u) != 0 || car.RedStopTime != 0f ||
                         (uint)anchor >= (uint)route.Length || anchor + 3 >= route.Length ||
                         (uint)car.LaneId >= (uint)graph.Lanes.Length || route[anchor].LaneId != car.LaneId)
@@ -124,10 +146,14 @@ public partial struct VehicleRoutingSystem
                     float line = graph.Lanes[car.LaneId].Length - car.Distance - sizes[i].Length * 0.5f;
                     int connector = route[anchor + 1].LaneId, exit = route[anchor + 2].LaneId;
                     if (line < 0f || line > 0.25f || (uint)exit >= (uint)Delays.Length || Delays[exit] < 4f ||
-                        graph.Crossover(exit).x < 0 || (uint)connector >= (uint)graph.Lanes.Length ||
+                        (uint)connector >= (uint)graph.Lanes.Length ||
                         graph.Roads[graph.Lanes[connector].RoadIndex].Type != RoadAuthoring.RoadType.Intersection)
                         continue;
-                    ++anchor;
+                    // Only a shared curb lane has another legal movement at
+                    // the line. Keep the connector elsewhere and look for a
+                    // way around the queue beyond it.
+                    if (graph.Crossover(exit).x >= 0) ++anchor;
+                    else if (graph.Lanes[car.LaneId].SuccessorCount < 2) continue;
                 }
                 else if (!CanChange(ref graph, car, sizes[i], route)) continue;
                 if (!Granted.Contains(trip.Id)) search.TryImprove(anchor, trip.DestinationLane, route);
