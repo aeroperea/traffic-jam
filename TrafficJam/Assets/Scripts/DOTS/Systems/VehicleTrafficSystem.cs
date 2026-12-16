@@ -511,6 +511,29 @@ public partial struct VehicleTrafficSystem : ISystem
             // phases. Extending green at zero remaining time would display
             // green but refuse every new approach, even on parallel lanes.
             signal.Advance(DeltaTime, Settings, false, active.Length != 0);
+            // A cross-street right still clearing from the previous cycle
+            // precludes protection. Use normal permissive priority instead.
+            if (redTurn == 0 && previousPhase != signal.Phase && (previousPhase == SignalPhase.AllRedToNorthSouth ||
+                previousPhase == SignalPhase.AllRedToEastWest))
+            {
+                // Only a real queue head with receiving space can call an
+                // advance. Use the existing per-junction snapshot once per phase.
+                byte calls = 0;
+                bool queued = false;
+                foreach (var head in Crossings.GetValuesForKey(signal.RoadIndex))
+                {
+                    if (head.Committed || head.Movement != 1 || head.ToLine > 6f ||
+                        !signal.Allows(head.From) || (signal.OccupiedArms & head.Arms) != 0) continue;
+                    if (CheckHeads && !IsFirst(Lanes, Bins, head.Approach,
+                        Graph.Value.Lanes[head.Approach].Length, head.Distance, head.TripId)) continue;
+                    if (ExitBlock(head) != ThroughHold.None) continue;
+                    calls |= head.EntryArm;
+                    queued |= HasLeftQueue(head);
+                }
+                if (!queued) calls = 0;
+                signal.LeftArms = calls;
+                if (calls != 0) signal.LeftRemaining = JunctionSignal.ProtectedLeftSeconds;
+            }
             // On its own green the same committed turn now has ordinary
             // priority. Keep its path in active, including all merge checks.
             if (redTurn != 0 && signal.Allows(redFrom)) redTurn = 0;
@@ -524,11 +547,13 @@ public partial struct VehicleTrafficSystem : ISystem
             byte protectedArms = signal.ProtectedArms;
             int turnEntryBlocks = (signal.OccupiedArms & ~signal.TurnEntryClear) |
                 (signal.RequestedArms & signal.OpenArms);
-            if ((open || yellow != 0) && active.Length < JunctionSignal.MaxGrants)
+            if ((open || yellow != 0 || signal.LeftArms != 0) && active.Length < JunctionSignal.MaxGrants)
             {
                 foreach (var observed in Crossings.GetValuesForKey(signal.RoadIndex))
                 {
-                    if (observed.Committed || (open ? !signal.Allows(observed.From) :
+                    if (observed.Committed || (signal.LeftArms != 0 ?
+                        observed.Movement != 1 || !signal.ProtectedLeft(observed.From) :
+                        open ? !signal.Allows(observed.From) :
                         (yellow & observed.EntryArm) == 0 ||
                         !CanReachYellow(observed, signal, signal.Phase != previousPhase))) continue;
                     if (CheckHeads && !IsFirst(Lanes, Bins, observed.Approach,
@@ -572,6 +597,10 @@ public partial struct VehicleTrafficSystem : ISystem
                 }
             }
 
+            // Gap out once the lead has had time to stage and there is
+            // nobody else in the pocket. The next tick opens regular green.
+            if (signal.LeftArms != 0 && signal.LeftRemaining <= 2f && candidates.Length == 0)
+                signal.LeftRemaining = 0f;
             var decision = new JunctionDecision
             {
                 OccupiedArms = signal.OccupiedArms, AllowRedStop = allowRed, YellowArms = yellow,
@@ -609,6 +638,21 @@ public partial struct VehicleTrafficSystem : ISystem
             decision.MergingArms &= paired;
             signal.RightOnRedTripId = redTurn;
             Decisions.TryAdd(signal.RoadIndex, decision);
+        }
+
+        bool HasLeftQueue(in Crossing head)
+        {
+            // Read only the nearby bins in this pocket. The sign bit
+            // marks lateral projections even when the vehicle is stopped.
+            int followers = 0;
+            float back = math.max(0f, head.Distance - 18f);
+            int end = Bins.Cell(head.Distance);
+            for (int cell = Bins.Cell(back); cell <= end; ++cell)
+                foreach (var other in Lanes.GetValuesForKey(Bins.Key(head.Approach, cell)))
+                    if (other.TripId != head.TripId && other.Distance >= back && other.Distance < head.Distance &&
+                        other.HalfLength > 0f && math.asint(other.Speed) >= 0 && other.Speed < 2f &&
+                        ++followers == 2) return true;
+            return false;
         }
 
         bool CanReachYellow(in Crossing car, in JunctionSignal signal, bool onset)

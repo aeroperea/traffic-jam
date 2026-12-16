@@ -129,6 +129,38 @@ public class FiveLaneTrafficTests
         Assert.Greater(em.GetComponentData<VehicleMotionLimit>(next).MaxAdvance, 0);
     }
 
+    [TestCase(true, false, true)]
+    [TestCase(true, false, false)]
+    [TestCase(false, false, false)]
+    [TestCase(true, true, true)]
+    public void AdvanceRequiresReadyLeftAndKeepsOppositionAndWalkClosed(bool left, bool blocked, bool queue)
+    {
+        Build(northbound: true, parallel: true);
+        SetPhase(SignalPhase.AllRedToNorthSouth, 0f);
+        if (left) Add(1, 28, 4, 8, 21);
+        if (queue)
+        {
+            Add(4, 21, 4, 8, 21);
+            Add(5, 14, 4, 8, 21);
+        }
+        if (blocked) Add(3, 3, 21);
+        Add(2, 28, 3, 6, 10);
+        var signal = Step();
+        bool called = left && queue && !blocked;
+        Assert.AreEqual(called, signal.ProtectedLeft(RoadDirection.North));
+        Assert.AreEqual(left && !blocked, signal.HasGrant(1));
+        Assert.AreEqual(left && !blocked && !called, signal.IsWaitingTurn(1));
+        Assert.AreEqual(!called, signal.HasGrant(2));
+        Assert.AreEqual(!called, signal.WalkOpen);
+        if (!called) return;
+        Assert.AreEqual(LightState.Red, signal.NorthSouth);
+        signal.LeftRemaining = 0f;
+        em.SetComponentData(light, signal);
+        signal = Step();
+        Assert.AreEqual(0, signal.LeftArms);
+        Assert.IsTrue(signal.WalkOpen && signal.HasGrant(2));
+    }
+
     void BeginYellow(float seconds)
     {
         using var query = em.CreateEntityQuery(typeof(TrafficSettings));

@@ -214,7 +214,8 @@ public sealed partial class TrafficViewControls
                     if (TrySignal(em, lane.RoadIndex, out var signal))
                     {
                         var aspect = signal.Aspect(from);
-                        signalInfo = $"    /    {aspect}";
+                        signalInfo = turn == 1 && signal.ProtectedLeft(from) ?
+                            "    /    Protected left" : $"    /    {aspect}";
                         if (signal.IsWaitingTurn(trip.Id))
                             action = (signal.ProtectedArms & (1 << (int)to)) != 0 ?
                                 "Yielding at the crosswalk" : "Waiting for a turning gap";

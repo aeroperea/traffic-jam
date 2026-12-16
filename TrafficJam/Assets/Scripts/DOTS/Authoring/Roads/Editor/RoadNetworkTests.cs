@@ -369,6 +369,8 @@ public class RoadNetworkTests
             }
             Assert.Greater(audit.Starts, 0);
             Assert.Greater(audit.RedTurns, 0);
+            Debug.Log($"PROTECTED LEFT {audit.ProtectedLefts} entries with the arrow.");
+            Assert.Greater(audit.ProtectedLefts, 0);
             Debug.Log($"CONSTRUCTION {constructionTraffic.Count} trips used the open side, no closed-lane entries.");
             Assert.IsNotEmpty(constructionTraffic);
             Debug.Log($"CAR SAFETY {audit.Entries} vehicle entries including {audit.RedTurns} legal red turns, " +
@@ -930,7 +932,7 @@ public class RoadNetworkTests
                             if (byRoad.TryGetValue(next.RoadIndex, out var signal))
                             {
                                 Assert.IsTrue(DirectionByteCodec.TryUnpack(next.DirectionKey, out var to, out var from));
-                                if (signal.Allows(from) && ((int)to - (int)from + 4) % 4 == 1)
+                                if ((signal.Allows(from) || signal.ProtectedLeft(from)) && ((int)to - (int)from + 4) % 4 == 1)
                                 {
                                     ++greenLefts;
                                     if (state.Speed <= 0.25f)
@@ -1061,6 +1063,7 @@ public class RoadNetworkTests
                                 if (state.Distance + 0.5f * length > lane.Length + 0.001f)
                                 {
                                     Assert.IsTrue(signal.Allows(from) || signal.RightOnRedTripId == trip.Id ||
+                                        signal.ProtectedLeft(from) && ((int)to - (int)from + 4) % 4 == 1 ||
                                         pedestrians.EnteredOnYellow(trip.Id, state.RouteIndex + 1),
                                         "A front bumper passed a closed signal without permission.");
                                     Assert.IsTrue(signal.HasGrant(trip.Id));

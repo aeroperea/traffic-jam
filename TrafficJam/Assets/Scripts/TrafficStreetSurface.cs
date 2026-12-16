@@ -12,7 +12,9 @@ public sealed class TrafficStreetSurface : MonoBehaviour
     [SerializeField] MeshRenderer[] straightTiles;
     readonly List<MeshRenderer> replaced = new();
     World world;
-    EntityQuery networks;
+    EntityQuery networks, signals;
+    Mesh arrow;
+    Material arrowGreen;
     Entity owner;
     BlobAssetReference<RoadGraph> drawn;
     GameObject surface;
@@ -28,6 +30,7 @@ public sealed class TrafficStreetSurface : MonoBehaviour
             if (current == null || !current.IsCreated) return;
             world = current;
             networks = world.EntityManager.CreateEntityQuery(ComponentType.ReadOnly<RoadNetwork>());
+            signals = world.EntityManager.CreateEntityQuery(ComponentType.ReadOnly<JunctionSignal>());
         }
         if (world == null) return;
         if (!networks.TryGetSingleton<RoadNetwork>(out var network) || !network.Graph.IsCreated)
@@ -36,7 +39,11 @@ public sealed class TrafficStreetSurface : MonoBehaviour
             return;
         }
         var entity = networks.GetSingletonEntity();
-        if (owner == entity && drawn == network.Graph) return;
+        if (owner == entity && drawn == network.Graph)
+        {
+            if (arrow) DrawAdvances();
+            return;
+        }
         ClearSurface();
         owner = entity;
         drawn = network.Graph;
@@ -78,6 +85,37 @@ public sealed class TrafficStreetSurface : MonoBehaviour
         renderer.lightProbeUsage = LightProbeUsage.Off;
         renderer.reflectionProbeUsage = ReflectionProbeUsage.Off;
         foreach (var tile in replaced) tile.forceRenderingOff = true;
+        if (graph.FiveLane)
+        {
+            arrowGreen = Finish("Protected left", new Color(0.01f, 1f, 0.28f));
+            arrow = new Mesh { name = "Advance arrow" };
+            arrow.vertices = new[]
+            {
+                new Vector3(-1.5f,0,0), new Vector3(-0.3f,0,1), new Vector3(-0.3f,0,-1),
+                new Vector3(-0.3f,0,0.32f), new Vector3(1.2f,0,0.32f),
+                new Vector3(1.2f,0,-0.32f), new Vector3(-0.3f,0,-0.32f)
+            };
+            arrow.triangles = new[] { 0,1,2, 3,4,5, 3,5,6 };
+            DrawAdvances();
+        }
+    }
+
+    void DrawAdvances()
+    {
+        var render = new RenderParams(arrowGreen) { shadowCastingMode = ShadowCastingMode.Off };
+        using var lights = signals.ToComponentDataArray<JunctionSignal>(Unity.Collections.Allocator.Temp);
+        foreach (var light in lights)
+        {
+            if (light.LeftArms == 0 || (uint)light.RoadIndex >= drawn.Value.Roads.Length) continue;
+            Vector3 center = drawn.Value.Roads[light.RoadIndex].Center;
+            for (int side = 0; side < 4; side++)
+            {
+                if ((light.LeftArms & (1 << side)) == 0) continue;
+                var facing = Quaternion.Euler(0, 180 + side * 90, 0);
+                var point = center + facing * new Vector3(0, 0.12f, -9.5f);
+                Graphics.RenderMesh(render, arrow, 0, Matrix4x4.TRS(point, facing, Vector3.one));
+            }
+        }
     }
 
     static Vector2Int Key(Vector3 centre) =>
@@ -94,7 +132,11 @@ public sealed class TrafficStreetSurface : MonoBehaviour
 
     void Disconnect()
     {
-        if (world != null && world.IsCreated) networks.Dispose();
+        if (world != null && world.IsCreated)
+        {
+            networks.Dispose();
+            signals.Dispose();
+        }
         world = null;
         ClearSurface();
     }
@@ -112,6 +154,10 @@ public sealed class TrafficStreetSurface : MonoBehaviour
             Destroy(surface);
         }
         if (mesh) Destroy(mesh);
+        if (arrow) Destroy(arrow);
+        if (arrowGreen) Destroy(arrowGreen);
+        arrow = null;
+        arrowGreen = null;
         if (materials != null)
             foreach (var material in materials) Destroy(material);
         surface = null;

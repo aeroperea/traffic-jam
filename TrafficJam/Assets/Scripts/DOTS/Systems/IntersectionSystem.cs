@@ -29,6 +29,10 @@ public struct JunctionSignal : IComponentData
     public const int MaxGrants = 9; // Two primary grants plus seven inline IDs.
     FixedList32Bytes<uint> additional;
     public float StartOffsetSeconds, Remaining;
+    public const float ProtectedLeftSeconds = 4.5f;
+    public float LeftRemaining;
+    public byte LeftArms;
+    public bool ProtectedLeft(RoadDirection from) => (LeftArms & (1 << (int)from)) != 0;
     ushort yielding, cleared;
     public SignalPhase Phase;
     public const byte NorthSouthArms = (1 << (int)RoadDirection.North) | (1 << (int)RoadDirection.South);
@@ -70,7 +74,7 @@ public struct JunctionSignal : IComponentData
         Phase == SignalPhase.EastWestGreen ? NorthSouthArms :
         Phase == SignalPhase.Walk ? AllArms : (byte)0;
     public bool WalkClearing { get; private set; }
-    public byte OpenArms => Remaining > 0 && !WalkClearing ? (byte)(ParallelArms & ~VehicleArms) : (byte)0;
+    public byte OpenArms => LeftArms == 0 && Remaining > 0 && !WalkClearing ? (byte)(ParallelArms & ~VehicleArms) : (byte)0;
     public byte ProtectedArms => (byte)(OccupiedArms | (RequestedArms & OpenArms));
     public bool WalkOpen => OpenArms != 0;
     public bool PedestriansActive => Phase == SignalPhase.Walk || ProtectedArms != 0;
@@ -123,10 +127,10 @@ public struct JunctionSignal : IComponentData
         VehicleArms |= arms;
     }
 
-    public LightState NorthSouth => Phase == SignalPhase.NorthSouthGreen ? LightState.Green :
+    public LightState NorthSouth => LeftArms != 0 ? LightState.Red : Phase == SignalPhase.NorthSouthGreen ? LightState.Green :
         Phase == SignalPhase.NorthSouthYellow ? LightState.Yellow : LightState.Red;
 
-    public LightState EastWest => Phase == SignalPhase.EastWestGreen ? LightState.Green :
+    public LightState EastWest => LeftArms != 0 ? LightState.Red : Phase == SignalPhase.EastWestGreen ? LightState.Green :
         Phase == SignalPhase.EastWestYellow ? LightState.Yellow : LightState.Red;
 
     public LightState Aspect(RoadDirection entrySide)
@@ -142,6 +146,18 @@ public struct JunctionSignal : IComponentData
         throughHolds = 0;
         leftHolds = 0;
         VehicleArms = 0;
+        // The arrow leads the normal phase. Leave its entire green and
+        // parallel WALK window available after the protected movement.
+        if (LeftArms != 0)
+        {
+            LeftRemaining = math.max(0f, LeftRemaining - dt);
+            if (LeftRemaining <= 0.00001f)
+            {
+                LeftArms = 0;
+                LeftRemaining = 0;
+            }
+            return;
+        }
         if (started == 0)
         {
             started = 1;

@@ -23,6 +23,7 @@ public partial class CrossingEntryAudit : SystemBase
     public BlobAssetReference<PedestrianGraph> Paths;
     public BlobAssetReference<RoadGraph> Roads;
     public int Entries => entries.Count;
+    public int ProtectedLefts { get; private set; }
     readonly HashSet<(uint Trip, int RouteIndex)> legalRedEntries = new();
     public int RedTurns => legalRedEntries.Count;
     public bool EnteredOnRed(uint trip, int index) => legalRedEntries.Contains((trip, index));
@@ -96,6 +97,13 @@ public partial class CrossingEntryAudit : SystemBase
             {
                 Failure = $"Trip {trip.Id} entered road {lane.RoadIndex} without a valid movement grant.";
                 return;
+            }
+            if (light.LeftArms != 0)
+            {
+                if (!light.ProtectedLeft(from) || ((int)to - (int)from + 4) % 4 != 1 || light.WalkOpen)
+                    Failure = $"Trip {trip.Id} entered against a protected left at {lane.RoadIndex}.";
+                else ++ProtectedLefts;
+                continue;
             }
             if (light.Aspect(from) != LightState.Red) continue;
             if (light.RightOnRedTripId != trip.Id || ((int)to - (int)from + 4) % 4 != 3 ||
@@ -645,7 +653,7 @@ public sealed class CrosswalkCheck : IDisposable
             return; // Only a front bumper past the stop line establishes a new entry.
         if (signal.RightOnRedTripId != trip.Id)
         {
-            if (signal.Allows(from))
+            if (signal.Allows(from) || movement.Turn == 1 && signal.ProtectedLeft(from))
             {
                 greenEntries.Add((trip.Id, index));
                 return;
