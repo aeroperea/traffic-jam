@@ -10,6 +10,15 @@ public partial class VehicleMovementGroup : ComponentSystemGroup { }
 
 public struct Car : IComponentData { }
 
+// Fixed itineraries cannot divert around a congested merge.
+public struct ClockwiseTrip : IComponentData { }
+
+// Optional live demand. Standalone spawners retain their authored arrival policy.
+public struct TrafficVolume : IComponentData
+{
+    public int Requested;
+}
+
 public struct VehicleSize : IComponentData
 {
     // World-space footprint in metres, including the scale selected at spawn.
@@ -78,6 +87,13 @@ public struct TrafficPrefab : IBufferElementData
 
 public struct TrafficDemand : IComponentData
 {
+    // Unfilled slots from the last admission pass. Unassigned slots need no entity or route.
+    public int Waiting;
+
+    // An existing booking gets first claim on an unfilled request. A slider
+    // reduction cancels surplus slots immediately, never passenger bookings.
+    public int WaitingToEnter(int target, int active, int booked) =>
+        Unity.Mathematics.math.max(booked, Unity.Mathematics.math.min(Waiting, target - active));
     public uint LastId;
     public uint LoopApproachCount;
     public int NextEntrance, NextInterior, InteriorDepartures;

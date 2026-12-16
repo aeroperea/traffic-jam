@@ -31,13 +31,14 @@ public sealed partial class TrafficViewControls : MonoBehaviour
     Canvas hud;
     RectTransform toolbar, hint;
     UI.Slider speed;
-    UI.Slider population;
-    UI.Text count;
+    UI.Slider traffic, pedestrians;
+    UI.Text requested, active, waiting, walkTarget, onFoot;
+    EntityQuery cars, walkers;
     RectTransform populationRow;
     Entity cityOwner;
     World cityWorld;
     float nextPopulationRead;
-    int livePopulation = -1, targetPopulation = -1;
+    int lastRequested = -1, lastActive = -1, lastWaiting = -1, lastWalkTarget = -1, lastOnFoot = -1;
     UI.Text rate, pauseText, cameraText;
     Sprite rounded;
     Font font;
@@ -55,8 +56,7 @@ public sealed partial class TrafficViewControls : MonoBehaviour
 
     void OnDisable()
     {
-        cityWorld = null;
-        cityOwner = Entity.Null;
+        ReleasePopulation();
         nextPopulationRead = 0;
         ResetControls();
         if (hud) hud.gameObject.SetActive(false);
@@ -287,22 +287,49 @@ public sealed partial class TrafficViewControls : MonoBehaviour
 
     void BuildPopulation()
     {
-        populationRow = Rect(toolbar, "Population", 0, 66, Width, 62);
-        Image(Rect(populationRow, "Divider", 16, 0, Width - 32, 1), Surface, false);
-        Label(populationRow, "Caption", "PEOPLE   LIVE / TARGET", 12, 5, 162, 18, 13, Muted);
-        count = Label(populationRow, "Count", "", 12, 22, 162, 32, 21, Mint);
-        population = Slider(populationRow, "PopulationSlider", 182, 7, 280);
-        population.wholeNumbers = true;
-        population.onValueChanged.AddListener(SetPopulation);
-        var resetBox = Rect(populationRow, "ResetPopulation", 478, 8, 118, 42);
+        var row = populationRow = Rect(toolbar, "Population", 0, 66, Width, 112);
+        Image(Rect(row, "Divider", 16, 0, Width - 32, 1), Surface, false);
+        requested = Counter("Requested", "CARS REQUESTED", 8, 6, 144, Mint);
+        active = Counter("Active", "ACTIVE", 371, 6, 78, White);
+        waiting = Counter("Waiting", "WAITING TO ENTER", 454, 6, 146, Amber);
+        walkTarget = Counter("WalkTarget", "WALK-INS", 8, 58, 144, Mint);
+        onFoot = Counter("OnFoot", "ON FOOT", 371, 58, 78, White);
+        traffic = Slider(row, "TrafficSlider", 154, 7, 208);
+        traffic.wholeNumbers = true;
+        traffic.onValueChanged.AddListener(SetTraffic);
+        pedestrians = Slider(row, "PedestrianSlider", 154, 59, 208);
+        pedestrians.wholeNumbers = true;
+        pedestrians.maxValue = CityPopulation.MaxWalkIns;
+        pedestrians.onValueChanged.AddListener(SetWalkIns);
+        var resetBox = Rect(row, "ResetPopulation", 468, 59, 118, 42);
         var reset = resetBox.gameObject.AddComponent<UI.Button>();
         Style(reset, Image(resetBox, Surface, true, 9));
         reset.onClick.AddListener(() =>
         {
-            if (TryPopulation(out var city)) SetPopulation(city.Default);
+            if (!TryPopulation(out _)) return;
+            var settings = cityWorld.EntityManager.GetComponentData<TrafficSettings>(cityOwner);
+            SetTraffic(settings.DistributedTarget > 0 ? settings.DistributedTarget : settings.MaxVehicles);
+            SetWalkIns(CityPopulation.DefaultWalkIns);
         });
         Label(resetBox, "Label", "Default", 0, 0, 118, 42, 17, White);
-        populationRow.gameObject.SetActive(false);
+        row.gameObject.SetActive(false);
+
+        UI.Text Counter(string key, string caption, int x, int y, int width, Color color)
+        {
+            Label(row, key + "Caption", caption, x, y, width, 17, 13, Muted);
+            return Label(row, key, "", x, y + 16, width, 28, 21, color);
+        }
+    }
+
+    void ReleasePopulation()
+    {
+        if (cityWorld != null && cityWorld.IsCreated)
+        {
+            cars.Dispose();
+            walkers.Dispose();
+        }
+        cityWorld = null;
+        cityOwner = Entity.Null;
     }
 
     bool TryPopulation(out CityPopulation city)
@@ -311,15 +338,27 @@ public sealed partial class TrafficViewControls : MonoBehaviour
         var world = World.DefaultGameObjectInjectionWorld;
         if (world == null || !world.IsCreated) return false;
         var em = world.EntityManager;
-        if (world != cityWorld || !em.Exists(cityOwner) || !em.HasComponent<CityPopulation>(cityOwner))
+        if (world != cityWorld || !em.Exists(cityOwner) || !em.HasComponent<TrafficVolume>(cityOwner))
         {
-            using var query = em.CreateEntityQuery(ComponentType.ReadOnly<CityPopulation>());
+            ReleasePopulation();
+            using var query = em.CreateEntityQuery(ComponentType.ReadOnly<CityPopulation>(),
+                ComponentType.ReadOnly<TrafficVolume>(), ComponentType.ReadOnly<TrafficSettings>(),
+                ComponentType.ReadOnly<TrafficDemand>());
             if (query.CalculateEntityCount() != 1) return false;
             cityWorld = world;
             cityOwner = query.GetSingletonEntity();
+            cars = em.CreateEntityQuery(ComponentType.ReadOnly<Car>(), ComponentType.ReadOnly<VehicleState>());
+            walkers = em.CreateEntityQuery(ComponentType.ReadOnly<PedestrianState>());
         }
         city = em.GetComponentData<CityPopulation>(cityOwner);
         return true;
+    }
+
+    static void ShowCount(UI.Text label, ref int previous, int value)
+    {
+        if (previous == value) return;
+        previous = value;
+        label.text = value.ToString(CultureInfo.InvariantCulture);
     }
 
     void RefreshPopulation()
@@ -328,37 +367,56 @@ public sealed partial class TrafficViewControls : MonoBehaviour
         if (loaded != populationRow.gameObject.activeSelf)
         {
             populationRow.gameObject.SetActive(loaded);
-            toolbar.sizeDelta = new Vector2(Width, loaded ? 128 : 68);
-            hint.anchoredPosition = new Vector2(0, loaded ? -156 : -96);
+            toolbar.sizeDelta = new Vector2(Width, loaded ? 178 : 68);
+            hint.anchoredPosition = new Vector2(0, loaded ? -206 : -96);
         }
         if (!loaded) return;
-        if (population.maxValue != city.Maximum || population.minValue != city.Residents)
+        var em = cityWorld.EntityManager;
+        int max = em.GetComponentData<TrafficSettings>(cityOwner).MaxVehicles;
+        if (traffic.maxValue != max)
         {
-            // Changing the slider bounds clamps its value and can notify listeners.
-            population.onValueChanged.RemoveListener(SetPopulation);
-            population.maxValue = city.Maximum;
-            population.minValue = city.Residents;
-            population.onValueChanged.AddListener(SetPopulation);
+            traffic.onValueChanged.RemoveListener(SetTraffic);
+            traffic.maxValue = max;
+            traffic.onValueChanged.AddListener(SetTraffic);
         }
-        population.SetValueWithoutNotify(city.Target);
-        ShowPopulation(city);
+        int target = em.GetComponentData<TrafficVolume>(cityOwner).Requested;
+        int driving = cars.CalculateEntityCountWithoutFiltering();
+        traffic.SetValueWithoutNotify(target);
+        pedestrians.SetValueWithoutNotify(city.WalkTarget);
+        ShowCount(requested, ref lastRequested, target);
+        ShowCount(active, ref lastActive, driving);
+        ShowCount(waiting, ref lastWaiting, WaitingToEnter(em, cityOwner, target, driving));
+        ShowCount(walkTarget, ref lastWalkTarget, city.WalkTarget);
+        ShowCount(onFoot, ref lastOnFoot, walkers.CalculateEntityCountWithoutFiltering());
     }
 
-    void ShowPopulation(CityPopulation city)
+    public static int WaitingToEnter(EntityManager em, Entity owner, int target, int driving)
     {
-        if (livePopulation == city.Current && targetPopulation == city.Target) return;
-        livePopulation = city.Current;
-        targetPopulation = city.Target;
-        count.text = $"{livePopulation} / {targetPopulation}";
+        int bookings = 0;
+        if (em.HasBuffer<DepartureGate>(owner))
+            foreach (var gate in em.GetBuffer<DepartureGate>(owner, true))
+                if (gate.Queue != Entity.Null && em.HasBuffer<VehicleOrder>(gate.Queue))
+                    bookings += em.GetBuffer<VehicleOrder>(gate.Queue, true).Length - gate.Head;
+        return em.GetComponentData<TrafficDemand>(owner).WaitingToEnter(target, driving, bookings);
     }
 
-    void SetPopulation(float value)
+    void SetTraffic(float value)
+    {
+        if (!TryPopulation(out _)) return;
+        int target = Mathf.Clamp(Mathf.RoundToInt(value), 0, (int)traffic.maxValue);
+        cityWorld.EntityManager.SetComponentData(cityOwner, new TrafficVolume { Requested = target });
+        nextPopulationRead = 0;
+        traffic.SetValueWithoutNotify(target);
+        ShowCount(requested, ref lastRequested, target);
+    }
+
+    void SetWalkIns(float value)
     {
         if (!TryPopulation(out var city)) return;
-        city.Target = Mathf.Clamp(Mathf.RoundToInt(value), city.Residents, city.Maximum);
+        city.WalkTarget = Mathf.Clamp(Mathf.RoundToInt(value), 0, CityPopulation.MaxWalkIns);
         cityWorld.EntityManager.SetComponentData(cityOwner, city);
-        population.SetValueWithoutNotify(city.Target);
-        ShowPopulation(city);
+        pedestrians.SetValueWithoutNotify(city.WalkTarget);
+        ShowCount(walkTarget, ref lastWalkTarget, city.WalkTarget);
     }
 
     RectTransform Panel(RectTransform parent, string title, int top, int height)

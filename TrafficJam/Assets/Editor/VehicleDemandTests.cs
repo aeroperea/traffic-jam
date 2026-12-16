@@ -366,9 +366,22 @@ public class VehicleDemandTests
         Assert.AreEqual(1, cars.CalculateEntityCount());
         Assert.AreEqual(1, em.GetBuffer<VehicleOrder>(queue).Length);
 
+        // A controlled spawner can run without the resident or pedestrian systems.
+        em.AddComponentData(network, new TrafficVolume { Requested = 8 });
+        Tick();
+        Assert.AreEqual(1, cars.CalculateEntityCount());
+        Assert.AreEqual(1, em.GetComponentData<TrafficDemand>(network).Waiting, "Clamp to capacity before issuing requests.");
+        em.SetComponentData(network, new TrafficVolume());
+        Tick();
+        Assert.IsTrue(em.Exists(first), "Reducing demand must never despawn an active vehicle.");
         em.DestroyEntity(first);
         Tick();
+        Assert.Zero(cars.CalculateEntityCount());
+        Assert.AreEqual(1, em.GetBuffer<VehicleOrder>(queue).Length, "A booking should survive a demand pause.");
+        em.SetComponentData(network, new TrafficVolume { Requested = 1 });
+        Tick();
         Assert.AreEqual(customer, em.GetComponentData<VehicleRequester>(cars.GetSingletonEntity()).Value);
+        Assert.Zero(em.GetComponentData<TrafficDemand>(network).Waiting);
         Assert.AreEqual(0, em.GetBuffer<VehicleOrder>(queue).Length);
     }
 }

@@ -80,7 +80,7 @@ public sealed partial class TrafficViewControls
         if (!inspector) BuildInspector();
         bool right = point.x < Screen.width * 0.5f;
         inspector.anchorMin = inspector.anchorMax = inspector.pivot = new Vector2(right ? 1 : 0, 1);
-        inspector.anchoredPosition = new Vector2(right ? -20 : 20, populationRow.gameObject.activeSelf ? -212 : -152);
+        inspector.anchoredPosition = new Vector2(right ? -20 : 20, hint.anchoredPosition.y - hint.rect.height - 14);
         inspector.gameObject.SetActive(true);
         refreshAt = 0;
         RefreshSelection();

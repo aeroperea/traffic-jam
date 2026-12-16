@@ -139,66 +139,173 @@ public class RoadNetworkTests
     }
 
     [UnityTest]
-    public IEnumerator CityPopulationSliderFillsAndDrainsTheRaisedCap()
+    public IEnumerator CityVehiclePressure()
     {
         yield return new EnterPlayMode();
-        yield return EditorSceneManager.LoadSceneAsyncInPlayMode(City, new LoadSceneParameters(LoadSceneMode.Single));
-        var em = World.DefaultGameObjectInjectionWorld.EntityManager;
-        using var populations = em.CreateEntityQuery(ComponentType.ReadOnly<CityPopulation>());
-        double timeout = EditorApplication.timeSinceStartup + 90;
-        while (populations.IsEmptyIgnoreFilter && EditorApplication.timeSinceStartup < timeout)
-            yield return null;
-        Assert.AreEqual(1, populations.CalculateEntityCount());
-        var row = GameObject.Find("TrafficHUD").transform.Find("SafeArea/Toolbar/Population");
-        var slider = row.Find("PopulationSlider").GetComponent<UnityEngine.UI.Slider>();
-        while ((!row.gameObject.activeInHierarchy || slider.maxValue < 2048) &&
-            EditorApplication.timeSinceStartup < timeout)
-            yield return null;
-        Assert.IsTrue(row.gameObject.activeInHierarchy, "The HUD never enabled the population controls.");
-        CaptureView(Camera.main, "TrafficPopulation");
-        yield return CheckPopulation(em, populations.GetSingletonEntity());
-    }
-
-    static IEnumerator CheckPopulation(EntityManager em, Entity owner)
-    {
-        var row = GameObject.Find("TrafficHUD/SafeArea/Toolbar/Population").transform;
-        var slider = row.Find("PopulationSlider").GetComponent<UnityEngine.UI.Slider>();
-        var reset = row.Find("ResetPopulation").GetComponent<UnityEngine.UI.Button>();
-        var city = em.GetComponentData<CityPopulation>(owner);
-        Assert.AreEqual(city.Default, city.Target);
-        Assert.AreEqual(2048, city.Maximum);
-        using var guests = em.CreateEntityQuery(ComponentType.ReadOnly<CityVisitor>());
-        int before = guests.CalculateEntityCount();
-        float oldStep = Time.captureDeltaTime;
+        var world = World.DefaultGameObjectInjectionWorld;
+        var fixedGroup = world.GetExistingSystemManaged<FixedStepSimulationSystemGroup>();
+        var em = world.EntityManager;
+        var old = Time.captureDeltaTime;
+        fixedGroup.Enabled = false;
         try
         {
-            Time.captureDeltaTime = 0.125f;
-            Set(1f);
-            Assert.AreEqual(city.Maximum, em.GetComponentData<CityPopulation>(owner).Target);
-            int peak = 0;
-            for (int i = 0; i < 480; ++i)
-            {
-                yield return null;
-                int live = guests.CalculateEntityCount() + city.Residents;
-                peak = math.max(peak, live);
-                Assert.LessOrEqual(live, city.Maximum, "Visitor arrivals exceeded the target.");
-                if (live == city.Maximum) break;
-            }
-            int raised = guests.CalculateEntityCount();
-            Assert.AreEqual(city.Maximum, peak, "Population never filled the requested slots.");
-            Assert.Greater(raised, before, "Increasing the population must add real people.");
-            Set(0f);
-            Assert.AreEqual(city.Residents, em.GetComponentData<CityPopulation>(owner).Target);
-            for (int i = 0; i < 80; ++i) yield return null;
-            int reduced = guests.CalculateEntityCount();
-            Assert.Less(reduced, raised, "Reducing the population must stop replacing departing visitors.");
-            Press(reset);
-            Assert.AreEqual(city.Default, em.GetComponentData<CityPopulation>(owner).Target);
-            Debug.Log($"POPULATION live visitors {before} to {raised} to {reduced}, target restored to {city.Default}.");
-        }
-        finally { Time.captureDeltaTime = oldStep; }
+            yield return EditorSceneManager.LoadSceneAsyncInPlayMode(City, new LoadSceneParameters(LoadSceneMode.Single));
+            using var city = em.CreateEntityQuery(typeof(CityPopulation));
+            double limit = EditorApplication.timeSinceStartup + 90;
+            while (city.IsEmptyIgnoreFilter && EditorApplication.timeSinceStartup < limit) yield return null;
+            var owner = city.GetSingletonEntity();
+            var graph = em.GetComponentData<RoadNetwork>(owner).Graph;
+            var row = GameObject.Find("TrafficHUD").transform.Find("SafeArea/Toolbar/Population");
+            var traffic = row.Find("TrafficSlider").GetComponent<UnityEngine.UI.Slider>();
+            var walk = row.Find("PedestrianSlider").GetComponent<UnityEngine.UI.Slider>();
+            while (!row.gameObject.activeInHierarchy && EditorApplication.timeSinceStartup < limit) yield return null;
+            Assert.IsTrue(row.gameObject.activeInHierarchy);
+            Assert.AreEqual(160, traffic.value);
+            Assert.AreEqual(192, traffic.maxValue);
+            Assert.AreEqual(CityPopulation.DefaultWalkIns, walk.value);
 
-        void Set(float fraction)
+            using var cars = em.CreateEntityQuery(typeof(Car), typeof(VehicleState), typeof(VehicleTrip));
+            using var walkers = em.CreateEntityQuery(typeof(PedestrianState));
+            using var arrivals = em.CreateEntityQuery(typeof(WalkInVisitor));
+            using var signals = em.CreateEntityQuery(typeof(JunctionSignal));
+            var byRoad = new Dictionary<int, JunctionSignal>();
+            var audit = world.GetOrCreateSystemManaged<CrossingEntryAudit>();
+            audit.Roads = graph;
+            audit.Paths = em.GetComponentData<PedestrianNetwork>(owner).Graph;
+            world.GetExistingSystemManaged<TrafficSimulationGroup>().AddSystemToUpdateList(audit);
+            using var checks = new CrosswalkCheck(em, audit);
+            Time.captureDeltaTime = 0.125f;
+            var camera = Camera.main;
+            camera.enabled = false;
+            fixedGroup.Enabled = true;
+
+            // Count a departure only after the trip leaves the driving set at its
+            // destination. Failed routes and deleted queues must never inflate flow.
+            var previous = new Dictionary<uint, (bool AtGoal, bool Parking, bool Loop)>();
+            var current = new Dictionary<uint, (bool AtGoal, bool Parking, bool Loop)>();
+            var stopped = new Dictionary<uint, int>();
+            int exits = 0, parking = 0, laps = 0, resumed = 0;
+            const int minute = 60 * 8;
+            bool cold = Array.IndexOf(Environment.GetCommandLineArgs(), "-trafficHeavyStart") >= 0;
+            foreach (int target in cold ? new[] { 192, 24, 0 } : new[] { 160, 192, 0 })
+            {
+                if (target != 160) Drag(traffic, target / traffic.maxValue);
+                Assert.AreEqual(target, em.GetComponentData<TrafficVolume>(owner).Requested);
+                Assert.AreEqual(CityPopulation.DefaultWalkIns, city.GetSingleton<CityPopulation>().WalkTarget);
+                int peak = 0, total = 0, foot = 0, peakWaiting = 0, waiting = 0, longest = 0;
+                bool reducing = previous.Count > target;
+                int firstExit = exits, firstPark = parking, firstResume = resumed;
+                int lastFlow = exits + parking, frames = 0;
+                uint before = em.GetComponentData<TrafficDemand>(owner).LastId;
+                int duration = (target == 0 ? 10 : target == 160 ? 5 : 6) * minute;
+                while (frames < duration)
+                {
+                    yield return null;
+                    ++frames;
+                    using var list = cars.ToEntityArray(Allocator.Temp);
+                    using var lights = signals.ToComponentDataArray<JunctionSignal>(Allocator.Temp);
+                    byRoad.Clear();
+                    foreach (var signal in lights) byRoad.Add(signal.RoadIndex, signal);
+                    TrafficClearanceCheck.AssertSeparated(em, list);
+                    checks.Sample(list, byRoad);
+                    if (audit.Failure != null) Assert.Fail(audit.Failure);
+                    int moving = 0;
+                    current.Clear();
+                    foreach (var id in list)
+                    {
+                        var trip = em.GetComponentData<VehicleTrip>(id);
+                        var state = em.GetComponentData<VehicleState>(id);
+                        if (trip.Status == TripStatus.Unreachable) Assert.Fail($"Unreachable trip {trip.Id}");
+                        bool bay = trip.StopAtCurb != 0;
+                        float end = graph.Value.Lanes[trip.DestinationLane].Length * (bay ? 0.5f : 1f);
+                        current.Add(trip.Id, (state.LaneId == trip.DestinationLane && state.Distance >= end - 5f,
+                            bay, trip.ViaLoop != 0));
+                        stopped.TryGetValue(trip.Id, out int hold);
+                        if (state.Speed > 0.25f)
+                        {
+                            ++moving;
+                            if (hold >= 16) ++resumed;
+                            hold = 0;
+                        }
+                        else longest = math.max(longest, ++hold);
+                        stopped[trip.Id] = hold;
+                    }
+                    foreach (var pair in previous)
+                        if (!current.ContainsKey(pair.Key))
+                        {
+                            if (!pair.Value.AtGoal) Assert.Fail($"Trip {pair.Key} vanished before its destination.");
+                            if (pair.Value.Parking) ++parking;
+                            else ++exits;
+                            if (pair.Value.Loop) ++laps;
+                            stopped.Remove(pair.Key);
+                        }
+                    (previous, current) = (current, previous);
+
+                    var demand = em.GetComponentData<TrafficDemand>(owner);
+                    if (demand.LastId != list.Length + parking + exits) Assert.Fail("Unaccounted vehicle retirement.");
+                    if (target == 0 && demand.LastId != before) Assert.Fail("New car admitted during drain.");
+                    if (list.Length > math.max(target, current.Count)) Assert.Fail("Exceeded traffic request.");
+                    if (arrivals.CalculateEntityCount() > CityPopulation.DefaultWalkIns) Assert.Fail("Extra walk-in.");
+                    waiting = TrafficViewControls.WaitingToEnter(em, owner, target, list.Length);
+                    peakWaiting = math.max(peakWaiting, waiting);
+                    total += list.Length;
+                    foot += walkers.CalculateEntityCount();
+                    peak = math.max(peak, list.Length);
+                    if (target == 192 && frames == 16 && !cold)
+                    {
+                        Assert.AreEqual("192", row.Find("Requested").GetComponent<UnityEngine.UI.Text>().text);
+                        Assert.Greater(int.Parse(row.Find("Waiting").GetComponent<UnityEngine.UI.Text>().text), 0);
+                        CaptureView(camera, "TrafficPopulation");
+                    }
+                    if (frames % minute == 0)
+                    {
+                        int flow = exits + parking;
+                        Debug.Log($"CAR t={frames / 8} request={target} active={list.Length} moving={moving} " +
+                            $"waiting={waiting} exits={exits} parking={parking} laps={laps} completed/min={flow - lastFlow}");
+                        if (target > 0) Assert.Greater(flow, lastFlow, "A whole minute without a completed trip.");
+                        lastFlow = flow;
+                    }
+                    if (target == 0 && list.Length == 0) break;
+                }
+                Debug.Log($"CAR RESULT request={target} seconds={frames / 8f:F1} mean={total / (float)frames:F1} " +
+                    $"peak={peak} waitingPeak={peakWaiting} waitingEnd={waiting} walkersMean={foot / (float)frames:F1} end={previous.Count} " +
+                    $"exits={exits - firstExit} parking={parking - firstPark} restarts={resumed - firstResume} longestStop={longest / 8f:F1}");
+                if (reducing)
+                {
+                    Assert.LessOrEqual(previous.Count, target, "A stopped queue never drained.");
+                    if (target > 0) Assert.Greater(em.GetComponentData<TrafficDemand>(owner).LastId, before,
+                        "Lower demand must still refill the streets after the queue clears.");
+                }
+                else
+                {
+                    Assert.AreEqual(target, peak);
+                    Assert.Greater(total / (float)frames, target - 20);
+                    Assert.Greater(resumed, firstResume);
+                    Assert.Greater(exits, firstExit);
+                    Assert.Greater(parking, firstPark);
+                }
+            }
+            Assert.Greater(audit.Starts, 0);
+            Assert.Greater(audit.RedTurns, 0);
+            Debug.Log($"CAR SAFETY {audit.Entries} vehicle entries including {audit.RedTurns} legal red turns, " +
+                $"{audit.Starts} WALK admissions verified at the fixed step, {checks.Completed} crossings observed.");
+            Drag(walk, 1f);
+            Assert.AreEqual(CityPopulation.MaxWalkIns, city.GetSingleton<CityPopulation>().WalkTarget);
+            Assert.Zero(em.GetComponentData<TrafficVolume>(owner).Requested);
+            for (int i = 0; i < 80 && arrivals.CalculateEntityCount() < CityPopulation.MaxWalkIns; ++i)
+                yield return null;
+            Assert.AreEqual(CityPopulation.MaxWalkIns, arrivals.CalculateEntityCount());
+            Assert.Zero(cars.CalculateEntityCount());
+            Drag(walk, 0f);
+            for (int i = 0; i < 160; ++i) yield return null;
+            Assert.Less(arrivals.CalculateEntityCount(), CityPopulation.MaxWalkIns);
+            Press(row.Find("ResetPopulation").GetComponent<UnityEngine.UI.Button>());
+            Assert.AreEqual(160, em.GetComponentData<TrafficVolume>(owner).Requested);
+            Assert.AreEqual(CityPopulation.DefaultWalkIns, city.GetSingleton<CityPopulation>().WalkTarget);
+        }
+        finally { fixedGroup.Enabled = true; Time.captureDeltaTime = old; }
+
+        static void Drag(UnityEngine.UI.Slider slider, float fraction)
         {
             Canvas.ForceUpdateCanvases();
             var rail = (RectTransform)slider.handleRect.parent;

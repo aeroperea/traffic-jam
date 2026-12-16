@@ -8,6 +8,97 @@ using Unity.Mathematics;
 using Unity.Transforms;
 using Footprint = TrafficClearanceCheck.Footprint;
 
+// Frame samples can miss a brief WALK or a bumper entering just before red.
+// Record actual entries after both movement systems on every fixed tick.
+[DisableAutoCreation]
+[UpdateInGroup(typeof(TrafficSimulationGroup), OrderLast = true)]
+[UpdateAfter(typeof(PedestrianMovementSystem))]
+[UpdateAfter(typeof(VehicleMovementGroup))]
+public partial class CrossingEntryAudit : SystemBase
+{
+    EntityQuery signals, walkers, vehicles;
+    readonly Dictionary<int, JunctionSignal> junctions = new();
+    readonly Dictionary<Entity, int> crossing = new();
+    readonly HashSet<(uint Trip, int RouteIndex)> entries = new();
+    public BlobAssetReference<PedestrianGraph> Paths;
+    public BlobAssetReference<RoadGraph> Roads;
+    public int Entries => entries.Count;
+    public int RedTurns { get; private set; }
+    public string Failure { get; private set; }
+    public bool Entered(Entity person, int node) => crossing.TryGetValue(person, out int actual) && actual == node;
+    public int Starts { get; private set; }
+
+    protected override void OnCreate()
+    {
+        signals = GetEntityQuery(ComponentType.ReadOnly<JunctionSignal>());
+        walkers = GetEntityQuery(ComponentType.ReadOnly<PedestrianState>());
+        vehicles = GetEntityQuery(ComponentType.ReadOnly<Car>(), ComponentType.ReadOnly<VehicleState>(),
+            ComponentType.ReadOnly<VehicleSize>(), ComponentType.ReadOnly<VehicleTrip>());
+    }
+
+    protected override void OnUpdate()
+    {
+        if (Failure != null || !Paths.IsCreated) return;
+        using var lights = signals.ToComponentDataArray<JunctionSignal>(Allocator.Temp);
+        using var people = walkers.ToEntityArray(Allocator.Temp);
+        using var states = walkers.ToComponentDataArray<PedestrianState>(Allocator.Temp);
+        junctions.Clear();
+        foreach (var signal in lights) junctions.Add(signal.RoadIndex, signal);
+        for (int i = 0; i < states.Length; ++i)
+        {
+            var walker = states[i];
+            var person = people[i];
+            if (!walker.Crossing)
+            {
+                crossing.Remove(person);
+                continue;
+            }
+            if (crossing.TryGetValue(person, out int previous) && previous == walker.Node) continue;
+            var edge = Paths.Value.Segments[walker.Node];
+            if (!junctions.TryGetValue(edge.RoadIndex, out var signal) || (signal.OpenArms & edge.Arms) != edge.Arms)
+            {
+                Failure = $"Walker {person} started against WALK at road {edge.RoadIndex}, arm {edge.Arms}, open {signal.OpenArms}.";
+                return;
+            }
+            crossing[person] = walker.Node;
+            ++Starts;
+        }
+
+        using var cars = vehicles.ToEntityArray(Allocator.Temp);
+        using var trips = vehicles.ToComponentDataArray<VehicleTrip>(Allocator.Temp);
+        using var poses = vehicles.ToComponentDataArray<VehicleState>(Allocator.Temp);
+        using var sizes = vehicles.ToComponentDataArray<VehicleSize>(Allocator.Temp);
+        var routes = GetBufferLookup<RouteLane>(true);
+        ref var lanes = ref Roads.Value.Lanes;
+        for (int i = 0; i < cars.Length; ++i)
+        {
+            var car = poses[i];
+            var trip = trips[i];
+            if (trip.Status != TripStatus.Driving ||
+                car.Distance + 0.5f * sizes[i].Length <= lanes[car.LaneId].Length + TrafficClearanceCheck.Tolerance)
+                continue;
+            var route = routes[cars[i]];
+            int next = car.RouteIndex + 1;
+            if (next >= route.Length) continue;
+            var lane = lanes[route[next].LaneId];
+            if (!junctions.TryGetValue(lane.RoadIndex, out var light) || !entries.Add((trip.Id, next))) continue;
+            if (!light.HasGrant(trip.Id) || !DirectionByteCodec.TryUnpack(lane.DirectionKey, out var to, out var from))
+            {
+                Failure = $"Trip {trip.Id} entered road {lane.RoadIndex} without a valid movement grant.";
+                return;
+            }
+            if (light.Aspect(from) != LightState.Red) continue;
+            if (light.RightOnRedTripId != trip.Id || ((int)to - (int)from + 4) % 4 != 3 ||
+                (light.NorthSouth != LightState.Green && light.EastWest != LightState.Green))
+            {
+                Failure = $"Trip {trip.Id} entered road {lane.RoadIndex} illegally on red ({from} to {to}).";
+                return;
+            }
+            ++RedTurns;
+        }
+    }
+}
+
 /// <summary>Observes the city play test at 125 ms intervals without changing simulation state.</summary>
 public sealed class CrosswalkCheck : IDisposable
 {
@@ -63,8 +154,11 @@ public sealed class CrosswalkCheck : IDisposable
     public int GroupNode { get; private set; }
     long clearanceChecks, parkedCarChecks, parkedWalkerChecks;
 
-    public CrosswalkCheck(EntityManager em)
+    readonly CrossingEntryAudit audit;
+
+    public CrosswalkCheck(EntityManager em, CrossingEntryAudit audit = null)
     {
+        this.audit = audit;
         this.em = em;
         using var network = em.CreateEntityQuery(ComponentType.ReadOnly<RoadNetwork>());
         using var pedestrianNetwork = em.CreateEntityQuery(ComponentType.ReadOnly<PedestrianNetwork>());
@@ -389,9 +483,13 @@ public sealed class CrosswalkCheck : IDisposable
             var aspect = (arm & EastWest) != 0 ? signal.NorthSouth : signal.EastWest;
             bool brieflyOpen = (previouslyBlocked[road] & signal.OccupiedArms & arm) != 0 &&
                 (aspect == LightState.Yellow || (aspect == LightState.Green && (signal.Remaining <= 0 || signal.WalkClearing)));
-            if (seen && (changed || !last.State.Crossing) && !brieflyOpen &&
+            if (audit != null && !audit.Entered(walker, state.Node))
+                Assert.Fail(audit.Failure ?? $"No fixed-step admission for {walker} at node {state.Node}.");
+            if (audit == null && seen && (changed || !last.State.Crossing) && !brieflyOpen &&
                 ((signal.OpenArms | previouslyOpen[road]) & arm) == 0)
-                Assert.Fail($"Pedestrian {walker} started under a closed walk signal on arm {arm} of road {road}.");
+                Assert.Fail($"Pedestrian {walker} started under a closed walk signal on arm {arm} of road {road}. " +
+                    $"Phase {signal.Phase}, remaining {signal.Remaining}, occupied {signal.OccupiedArms}, open {signal.OpenArms}, " +
+                    $"previous open {previouslyOpen[road]}, blocked {previouslyBlocked[road]}, distance {state.Distance}");
             if ((parallelWalks[road] & arm) != 0 && advancing && state.Distance > Radius &&
                 state.Distance < segment.Length - Radius)
             {

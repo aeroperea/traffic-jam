@@ -32,7 +32,7 @@ public partial struct VehicleSpawnSystem : ISystem
         public int Lane, Exit;
     }
 
-    EntityQuery vehicles, gates, visitors;
+    EntityQuery vehicles, gates, clockwise;
     BlobAssetReference<RoadGraph> cachedGraph;
     NativeList<InteriorStart> starts;
     float countdown;
@@ -44,7 +44,7 @@ public partial struct VehicleSpawnSystem : ISystem
         state.RequireForUpdate<RoadNetwork>();
         vehicles = SystemAPI.QueryBuilder().WithAll<Car, VehicleState>().Build();
         gates = SystemAPI.QueryBuilder().WithAll<DepartureGate>().Build();
-        visitors = SystemAPI.QueryBuilder().WithAll<CityVisitor>().Build();
+        clockwise = SystemAPI.QueryBuilder().WithAll<Car, ClockwiseTrip>().Build();
         starts = new NativeList<InteriorStart>(0, Allocator.Persistent);
     }
 
@@ -63,35 +63,32 @@ public partial struct VehicleSpawnSystem : ISystem
         countdown = math.max(0.05f, config.SpawnInterval);
 
         int active = vehicles.CalculateEntityCountWithoutFiltering();
-        int available = config.MaxVehicles - active;
+        bool controlled = SystemAPI.TryGetSingleton<TrafficVolume>(out var volume);
+        int target = controlled ? math.clamp(volume.Requested, 0, config.MaxVehicles) : config.MaxVehicles;
+        int available = target - active;
         var graph = SystemAPI.GetSingleton<RoadNetwork>().Graph;
         if (!graph.IsCreated || config.DistributedTarget <= 0) cachedGraph = default;
         if (available <= 0 || !graph.IsCreated) return;
 
         // Only sample nearby rear bumpers on ticks when a new trip is due.
         bool lateral = graph.Value.FiveLane || graph.Value.LaneChanges.Length != 0;
-        int missing = math.min(config.MaxVehicles, config.DistributedTarget) - active;
+        int missing = controlled && config.DistributedTarget > 0 ? available :
+            math.min(config.MaxVehicles, config.DistributedTarget) - active;
         bool planned = SystemAPI.TryGetSingleton<CityPopulation>(out var population);
         SystemAPI.TryGetSingleton<ResidentNetwork>(out var city);
-        int visitorBudget = planned && city.Domain.IsCreated ?
-            math.max(0, math.min(population.Drivers - active,
-                population.Visitors - visitors.CalculateEntityCountWithoutFiltering())) : 0;
-        if (planned)
-        {
-            missing = math.min(missing, visitorBudget);
-            // A lower target drains naturally. Never delete an occupied car.
-            if (visitorBudget == 0 && gates.IsEmptyIgnoreFilter) return;
-        }
+        if (planned && !city.Domain.IsCreated) return;
         bool distribute = missing > 0;
         bool pickups = distribute || !gates.IsEmptyIgnoreFilter;
         int entries = 1 + (lateral ? 1 : 0) + (pickups ? 2 : 0);
         // A crossover uses both ordinary lanes. No departure ever targets
         // the diagonal itself, so two reservations per sample suffice.
         if (graph.Value.FiveLane) entries *= 2;
+        if (controlled) ++entries;
         var bumpers = new NativeParallelMultiHashMap<int, float>(math.max(1, entries * active), state.WorldUpdateAllocator);
         var snapshot = new CheckStarts
         {
             Graph = graph, Bumpers = bumpers.AsParallelWriter(), Lateral = lateral, Pickups = pickups,
+            CountQueues = controlled, Trips = SystemAPI.GetComponentLookup<VehicleTrip>(true),
             Changes = SystemAPI.GetComponentLookup<VehicleLaneChange>(true),
             Routes = SystemAPI.GetBufferLookup<RouteLane>(true), MaxLength = config.VehicleLength
         }.ScheduleParallel(state.Dependency);
@@ -101,8 +98,12 @@ public partial struct VehicleSpawnSystem : ISystem
             Graph = graph, Bumpers = bumpers, MinGap = config.MinGap, Available = available,
             Starts = starts, Missing = missing, Distributed = config.DistributedTarget > 0,
             Rebuild = distribute && graph != cachedGraph,
-            LoopEvery = config.LoopEvery,
-            Planned = planned, VisitorBudget = visitorBudget, Domain = city.Domain,
+            // One fixed trip per two loop segments. Overflow uses ordinary routable destinations.
+            LoopEvery = controlled && clockwise.CalculateEntityCountWithoutFiltering() >=
+                math.max(1, graph.Value.ClockwiseLoop.Length / 2) ? 0 : config.LoopEvery,
+            Planned = planned, Controlled = controlled, Domain = city.Domain,
+            // Allow roughly half an equal share of the fleet to queue per exit.
+            ExitQueueLimit = math.max(4, target / math.max(1, 2 * graph.Value.Exits.Length)),
             MaxWalkSq = population.MaxWalkDistance * population.MaxWalkDistance,
             Places = SystemAPI.GetBufferLookup<PlaceAccess>(true),
             Gates = SystemAPI.GetBufferLookup<DepartureGate>(),
@@ -121,6 +122,8 @@ public partial struct VehicleSpawnSystem : ISystem
     {
         [ReadOnly] public BlobAssetReference<RoadGraph> Graph;
         public NativeParallelMultiHashMap<int, float>.ParallelWriter Bumpers;
+        [ReadOnly] public ComponentLookup<VehicleTrip> Trips;
+        public bool CountQueues;
         [ReadOnly] public ComponentLookup<VehicleLaneChange> Changes;
         [ReadOnly] public BufferLookup<RouteLane> Routes;
         public float MaxLength;
@@ -142,6 +145,11 @@ public partial struct VehicleSpawnSystem : ISystem
         {
             float rear = vehicle.Distance - 0.5f * (size.Length > 0 ? size.Length : MaxLength);
             Reserve(vehicle.LaneId, rear, false);
+            // [0, laneCount) is occupied pavement, negative keys are upcoming
+            // reservations. Use the remaining range to count slow trips per exit.
+            if (CountQueues && vehicle.Speed < 2f && Trips.TryGetComponent(entity, out var trip) &&
+                trip.StopAtCurb == 0 && (uint)trip.DestinationLane < Graph.Value.Lanes.Length)
+                Bumpers.Add(Graph.Value.Lanes.Length + trip.DestinationLane, 0);
             // A pickup must not materialize ahead of a committed vehicle leaving a junction.
             if (Pickups && Routes.TryGetBuffer(entity, out var route) && (uint)(vehicle.RouteIndex + 1) < route.Length)
             {
@@ -164,10 +172,9 @@ public partial struct VehicleSpawnSystem : ISystem
         public float MinGap;
         public int Available, LoopEvery;
         public NativeList<InteriorStart> Starts;
-        public int Missing;
+        public int Missing, ExitQueueLimit;
         public bool Rebuild, Distributed;
-        public bool Planned;
-        public int VisitorBudget;
+        public bool Planned, Controlled;
         public float MaxWalkSq;
         [ReadOnly] public BlobAssetReference<PersonDomain> Domain;
         [ReadOnly] public BufferLookup<PlaceAccess> Places;
@@ -180,6 +187,9 @@ public partial struct VehicleSpawnSystem : ISystem
 
         void Execute(Entity owner, ref TrafficDemand demand, in DynamicBuffer<TrafficPrefab> prefabs)
         {
+            // Reconcile tickets with completions and slider changes before serving
+            // bookings. Only a safe, successful departure consumes a ticket.
+            if (Controlled) demand.Waiting = Available;
             ref var graph = ref Graph.Value;
             int boundaries = graph.Entrances.Length;
             DynamicBuffer<PlaceAccess> access = default;
@@ -187,9 +197,7 @@ public partial struct VehicleSpawnSystem : ISystem
             bool bookings = Gates.TryGetBuffer(owner, out var gates) && gates.Length >= boundaries;
             int count = bookings ? gates.Length : boundaries;
             bool local = Parking.TryGetBuffer(owner, out var parking) && parking.Length == graph.Lanes.Length;
-            // Visitor walks keep population slots after parking, so the
-            // departure queue has fewer chances to admit incoming traffic.
-            int interiorQuota = local && !Planned ? 8 : 2;
+            int interiorQuota = local ? (Planned ? 4 : 8) : 2;
             bool opening = demand.LastId == 0;
             int added = 0;
             bool hasLoop = LoopEvery > 0 && graph.ClockwiseLoop.Length > 1 &&
@@ -217,7 +225,7 @@ public partial struct VehicleSpawnSystem : ISystem
                 if (curb && validStart && Reserved(ref graph, start)) continue;
                 // Count successful departures on this approach only, independent of other queues.
                 bool onApproach = !curb && hasLoop && start == graph.LoopEntrance;
-                bool viaLoop = onApproach && (!Planned || VisitorBudget > 0) &&
+                bool viaLoop = onApproach &&
                     demand.LoopApproachCount % (uint)LoopEvery == 0;
                 // Never dequeue a passenger until the car has a safe slot. Preserve scheduled
                 // laps, but even a loop-every-car demo must give the queue a turn.
@@ -225,7 +233,6 @@ public partial struct VehicleSpawnSystem : ISystem
                 if (bookings && (!viaLoop || (LoopEvery == 1 && (demand.LoopApproachCount & 1) != 0)))
                     order = PeekOrder(ref gates.ElementAt(entrance), validStart);
                 bool booked = order.Requester != Entity.Null;
-                if (!booked && Planned && VisitorBudget <= 0) continue;
                 if (!booked && curb) continue;
                 // Keep space for bookings. Otherwise the boundary queue alone
                 // refills the cap, draining the rest of the grid after startup.
@@ -262,7 +269,7 @@ public partial struct VehicleSpawnSystem : ISystem
                     viaLoop ? graph.LoopExit : SelectExit(ref graph, start, id + visitor.Journey.To);
                 // Incoming visitors can stop in the city too. A bus or truck
                 // that cannot fit a bay keeps its through route at full size.
-                if (Planned && local && !booked && !viaLoop)
+                if (Planned && local && !booked && !viaLoop && id % 3 == 0)
                 {
                     float parkedScale = CurbParking.ScaleFor(prefab);
                     if (parkedScale > 0f)
@@ -272,7 +279,7 @@ public partial struct VehicleSpawnSystem : ISystem
                     }
                 }
                 if (destination < 0) continue;
-                if (Planned && !booked) --VisitorBudget;
+                if (!booked && !viaLoop && order.Bay == Entity.Null && Saturated(destination)) continue;
                 if (booked) TakeOrder(ref gates.ElementAt(entrance), order.Bay);
                 if (onApproach) ++demand.LoopApproachCount;
                 float distance = curb ? graph.Lanes[start].Length * 0.5f : 0;
@@ -282,6 +289,7 @@ public partial struct VehicleSpawnSystem : ISystem
                     ViaLoop = (byte)(viaLoop ? 1 : 0), StopAtCurb = (byte)(order.Bay == Entity.Null ? 0 : 1)
                 }, order, visitor);
                 demand.LastId = id;
+                if (Controlled) --demand.Waiting;
                 if (!booked) demand.InteriorDepartures = 0;
                 ++added;
                 --budget;
@@ -309,6 +317,10 @@ public partial struct VehicleSpawnSystem : ISystem
                 float distance = middle + offset * Random.CreateFromIndex(id - 1).NextFloat();
                 if (!RoomAhead(ref graph, lane, distance + half + MinGap)) continue;
                 int destination = slot.Exit;
+                // Most city traffic continues by car. Only local visits need
+                // a bay and a last-mile walk. Screen through trips before GOAP.
+                bool localTrip = local && (!Planned || id % 5 == 0);
+                if (!localTrip && Saturated(destination)) continue;
                 CityVisitor visitor = default;
                 float3 door = default;
                 if (Planned)
@@ -318,21 +330,31 @@ public partial struct VehicleSpawnSystem : ISystem
                     door = access[visitor.Journey.To].Door;
                 }
                 Entity bay = Entity.Null;
-                // Reserve some distributed departures for trips continuing out
-                // of town. Otherwise most drivers turn into last-mile walkers.
-                bool localTrip = !Planned || opening || id % 3 != 0;
-                if (local && localTrip && CurbParking.ScaleFor(prefab) > 0f)
+                if (localTrip && CurbParking.ScaleFor(prefab) > 0f)
                     bay = ReserveNearby(ref graph, parking, slot.Lane, id, door, ref destination);
+                if (localTrip && bay == Entity.Null && Saturated(destination)) continue;
                 Spawn(ref graph, prefab, scale, distance, new VehicleTrip
                 {
                     StartLane = slot.Lane, DestinationLane = destination, Id = id, Status = TripStatus.Pending,
                     StopAtCurb = (byte)(bay == Entity.Null ? 0 : 1)
                 }, new VehicleOrder { Bay = bay }, visitor);
                 demand.LastId = id;
+                if (Controlled) --demand.Waiting;
                 demand.InteriorDepartures = math.min(interiorQuota, demand.InteriorDepartures + 1);
                 --fill;
             }
             if (fill > 0) demand.InteriorDepartures = interiorQuota;
+        }
+
+        // Do not keep feeding a backed-up exit from every empty upstream tile.
+        // Try the next reachable origin, leaving existing trips and bookings intact.
+        bool Saturated(int destination)
+        {
+            if (!Controlled) return false;
+            int remaining = ExitQueueLimit;
+            foreach (var unused in Bumpers.GetValuesForKey(Graph.Value.Lanes.Length + destination))
+                if (--remaining == 0) return true;
+            return false;
         }
 
         // Choose a nearby destination by following actual outbound links. Bound
@@ -382,6 +404,7 @@ public partial struct VehicleSpawnSystem : ISystem
             in VehicleTrip trip, in VehicleOrder order, CityVisitor visitor)
         {
             var entity = Commands.Instantiate(prefab.Value);
+            if (trip.ViaLoop != 0) Commands.AddComponent<ClockwiseTrip>(entity);
             Entity person = order.Requester;
             if (visitor.Network != Entity.Null)
             {

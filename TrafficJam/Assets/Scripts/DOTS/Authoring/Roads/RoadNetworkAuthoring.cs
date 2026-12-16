@@ -116,13 +116,13 @@ public sealed class RoadNetworkAuthoring : MonoBehaviour
                 // A zero distributed target selects entrance-only traffic.
                 int drives = spawner.distributedTarget > 0 ?
                     Mathf.Min(spawner.distributedTarget, spawner.maxVehicles) : spawner.maxVehicles;
-                var population = new CityPopulation
+                var owner = GetEntity(TransformUsageFlags.None);
+                AddComponent(owner, new TrafficVolume { Requested = drives });
+                AddComponent(owner, new CityPopulation
                 {
-                    Residents = residents.population, WalkStarts = walkStarts, DriveStarts = drives,
-                    Current = residents.population, MaxWalkDistance = residents.maxWalkDistance
-                };
-                population.Target = population.Default;
-                AddComponent(GetEntity(TransformUsageFlags.None), population);
+                    WalkStarts = walkStarts, WalkTarget = CityPopulation.DefaultWalkIns,
+                    MaxWalkDistance = residents.maxWalkDistance
+                });
             }
             if (spawner && IsActiveAndEnabled(spawner) && spawner.localParking)
             {

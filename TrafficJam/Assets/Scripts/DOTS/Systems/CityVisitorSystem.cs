@@ -5,20 +5,14 @@ using Unity.Jobs;
 using Unity.Mathematics;
 using Unity.Transforms;
 
-// Permanent households plus a revolving population of visitors. A driver
-// who has parked and is walking still occupies exactly one visitor slot.
+// Extra arrivals on foot are independent of drivers and their last-mile walks.
+public struct WalkInVisitor : IComponentData { }
+
 public struct CityPopulation : IComponentData
 {
-    public int Residents, Target, WalkStarts, DriveStarts, Current;
+    public const int DefaultWalkIns = 16, MaxWalkIns = 128;
+    public int WalkStarts, WalkTarget;
     public float MaxWalkDistance;
-    // Share the remaining visitor slots between arrivals on foot and people
-    // who have parked. The opening mix reserves three quarters for drivers.
-    int DefaultOnFoot => DriveStarts > 0 ? DriveStarts / 3 : WalkStarts;
-    public int Default => Residents + DriveStarts + DefaultOnFoot;
-    public int Maximum => math.max(2048, Default);
-    public int Visitors => math.clamp(Target, Residents, Maximum) - Residents;
-    public int Drivers => math.min(DriveStarts, (Visitors * DriveStarts + (Default - Residents) / 2) /
-        math.max(1, Default - Residents));
 }
 
 // Kept on a parked vehicle after its trip and reservation data are retired.
@@ -64,16 +58,15 @@ public struct CityVisitor : IComponentData
 [UpdateAfter(typeof(WalkServiceSystem))]
 public partial struct CityVisitorSystem : ISystem
 {
-    EntityQuery residents, visitors, driving;
+    EntityQuery visitors, walkIns;
     float elapsed, needs;
     uint sequence;
 
     [BurstCompile]
     public void OnCreate(ref SystemState state)
     {
-        residents = SystemAPI.QueryBuilder().WithAll<ResidentState, ResidentJourney>().Build();
         visitors = SystemAPI.QueryBuilder().WithAll<CityVisitor>().Build();
-        driving = SystemAPI.QueryBuilder().WithAll<Car, VehicleState>().Build();
+        walkIns = SystemAPI.QueryBuilder().WithAll<CityVisitor, WalkInVisitor>().Build();
     }
 
     [BurstCompile]
@@ -87,15 +80,12 @@ public partial struct CityVisitorSystem : ISystem
             return;
         }
         elapsed += SystemAPI.Time.DeltaTime;
-        if (elapsed < 0.25f && sequence != 0) return;
+        if (elapsed < 0.25f && (sequence != 0 || population.WalkTarget <= 0)) return;
         needs += elapsed;
         float interval = math.max(0.1f, city.NeedInterval);
         int ticks = (int)math.floor(needs / interval);
         needs -= ticks * interval;
         Entity owner = SystemAPI.GetSingletonEntity<CityPopulation>();
-        int count = visitors.CalculateEntityCountWithoutFiltering();
-        SystemAPI.GetSingletonRW<CityPopulation>().ValueRW.Current =
-            residents.CalculateEntityCountWithoutFiltering() + count;
         var access = SystemAPI.GetSingletonBuffer<PlaceAccess>(true);
         var end = SystemAPI.GetSingleton<EndFixedStepSimulationEntityCommandBufferSystem.Singleton>();
         var handle = state.Dependency;
@@ -109,11 +99,8 @@ public partial struct CityVisitorSystem : ISystem
                 Transforms = SystemAPI.GetComponentLookup<LocalTransform>(true),
                 Commands = end.CreateCommandBuffer(state.WorldUnmanaged).AsParallelWriter()
             }.ScheduleParallel(handle);
-        // A parked driver's walk takes a pedestrian slot. Reserve only the
-        // missing driving slots, including cars already booked by residents
-        // when deciding how much space remains on the streets.
-        int active = driving.CalculateEntityCountWithoutFiltering();
-        int missing = population.Visitors - count - math.max(0, population.Drivers - active);
+        int missing = math.clamp(population.WalkTarget, 0, CityPopulation.MaxWalkIns) -
+            walkIns.CalculateEntityCountWithoutFiltering();
         if (missing > 0 && population.WalkStarts > 0)
         {
             int add = math.min(missing, sequence == 0 ? population.WalkStarts : 16);
@@ -153,6 +140,7 @@ public partial struct CityVisitorSystem : ISystem
             if (visitor.Journey.Status != JourneyStatus.Requested) return;
             visitor.Journey.Status = JourneyStatus.Walking;
             Entity person = Commands.CreateEntity(index);
+            Commands.AddComponent<WalkInVisitor>(index, person);
             Commands.AddComponent(index, person, visitor);
             Commands.AddComponent(index, person, new WalkEndpoints { Start = origin, End = places[visitor.Journey.To].Door });
             Commands.AddComponent(index, person, new WalkRequest { Status = WalkStatus.Pending });
