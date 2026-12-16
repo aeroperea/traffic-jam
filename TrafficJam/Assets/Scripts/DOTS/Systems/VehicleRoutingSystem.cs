@@ -98,16 +98,16 @@ public partial struct VehicleRoutingSystem : ISystem
                 math.max(1, signals.CalculateEntityCountWithoutFiltering() * JunctionSignal.MaxGrants), allocator);
             var protectedTrips = new CaptureGrants { Granted = grants.AsParallelWriter() }
                 .ScheduleParallel(signals, state.Dependency);
-            var observations = new SampleQueues { Queues = queues }
+            var observations = new SampleQueues { Queues = queues, Graph = graph }
                 .ScheduleParallel(vehicles, state.Dependency);
-            var forecast = new UpdateDelays { Queues = queues, Delays = delaySeconds, Reset = reset }
+            var forecast = new UpdateDelays { Queues = queues, Graph = graph, Delays = delaySeconds, Reset = reset }
                 .Schedule(delaySeconds.Length, 64, observations);
 
             SystemAPI.TryGetSingleton<TrafficSettings>(out var settings);
             state.Dependency = new ReconsiderRoutes
             {
                 Graph = graph, Delays = delaySeconds, Granted = grants,
-                Cohort = ++cohort & 3u, Braking = settings.Braking, MinGap = settings.MinGap,
+                Cohort = ++cohort, Braking = settings.Braking, MinGap = settings.MinGap,
                 Changes = SystemAPI.GetComponentTypeHandle<VehicleLaneChange>(true),
                 Trips = SystemAPI.GetComponentTypeHandle<VehicleTrip>(true),
                 States = SystemAPI.GetComponentTypeHandle<VehicleState>(true),
@@ -403,7 +403,9 @@ public struct VehicleRouteSearch : System.IDisposable
     {
         seconds = 0;
         if ((uint)lane.RoadIndex >= (uint)network.Roads.Length) return false;
-        int speed = lane.SpeedLimitKph != 0 ? lane.SpeedLimitKph : network.Roads[lane.RoadIndex].SpeedLimitKph;
+        ref var road = ref network.Roads[lane.RoadIndex];
+        if (road.Closed(lane)) return false;
+        int speed = lane.SpeedLimitKph != 0 ? lane.SpeedLimitKph : road.SpeedLimitKph;
         if (speed == 0 || !math.isfinite(lane.Length) || lane.Length <= 0f) return false;
         seconds = lane.Length * 3.6f / speed;
         return math.isfinite(seconds);

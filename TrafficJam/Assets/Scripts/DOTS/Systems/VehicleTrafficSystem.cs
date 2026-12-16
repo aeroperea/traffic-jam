@@ -260,10 +260,9 @@ public partial struct VehicleTrafficSystem : ISystem
             int cell = Bins.Cell(math.min(car.Distance, length));
             var occupant = new Occupant { TripId = trip.Id, Distance = car.Distance, HalfLength = half };
             Lanes.Add(Bins.Key(car.LaneId, cell), occupant);
-            // Keep both queues occupied until the rear clears the taper. On a
-            // short block with two opposing pockets only the final 6 m split.
+            // Project onto the other rank only in the shared part of a fork.
             int sibling = graph.Sibling(car.LaneId);
-            if (sibling >= 0 && car.Distance - half < length - (graph.FiveLane ? 6f : 10f))
+            if (graph.SharesEntry(car.LaneId, sibling, car.Distance - half))
                 Lanes.Add(Bins.Key(sibling, cell), occupant);
             if (graph.FiveLane)
             {
@@ -502,7 +501,6 @@ public partial struct VehicleTrafficSystem : ISystem
                     car.Waiting = car.Movement == 1 || (car.Movement == 3 && (protectedArms & car.Arms) != 0);
                     ThroughHold hold;
                     if (active.Length >= JunctionSignal.MaxGrants) hold = ThroughHold.Capacity;
-                    else if (redTurn != 0 && car.Movement == 1) hold = ThroughHold.RedTurn;
                     else if (car.Movement == 2 ? ThroughWalkBlocked(car, signal, protectedArms) :
                         (protectedArms & car.EntryArm) != 0)
                         hold = ThroughHold.Crossing;
@@ -513,6 +511,7 @@ public partial struct VehicleTrafficSystem : ISystem
                         if (hold == ThroughHold.None) hold = ExitBlock(car, reserved, shared);
                     }
                     if (hold == ThroughHold.None) active.Add(car);
+                    else if (car.Movement == 1) signal.RecordLeftHold(car.From, hold);
                     else if (car.Movement == 2 || car.Movement == 3)
                         signal.RecordHold(car.From, IsInner(car.Approach), hold);
                 }
@@ -684,6 +683,21 @@ public partial struct VehicleTrafficSystem : ISystem
 
         bool IsInner(int id) => id > Graph.Value.OtherLane(id);
 
+        bool DistantApproach(in Crossing car)
+        {
+            // Bound how far the oncoming nose can travel even at full
+            // acceleration. Using cruise speed from rest makes this gap
+            // impossible on a 30 m tile. Entry is still interlocked until
+            // the left actually clears, including if the driver slows.
+            const float gap = 2.4f;
+            float speed = math.max(0f, car.SpeedOrRear);
+            float cap = math.max(speed, Settings.CruiseSpeed);
+            float acceleration = math.max(0.01f, Settings.Acceleration);
+            float ramp = math.min(gap, (cap - speed) / acceleration);
+            float reach = speed * gap + acceleration * ramp * (gap - 0.5f * ramp);
+            return car.ToLine > reach + speed * DeltaTime;
+        }
+
         bool ClearOfThrough(in Crossing other, in Crossing through)
         {
             if (other.To == through.To || !other.Committed) return false;
@@ -712,6 +726,14 @@ public partial struct VehicleTrafficSystem : ISystem
             {
                 var other = active[i];
                 if (other.TripId == car.TripId) return ThroughHold.SharedQueue;
+                // A committed curb turn on the cross street stays in its
+                // own corner, outside the median-to-inner left arc. This
+                // does not admit a new red turn or waive a shared exit.
+                if ((car.Movement == 1 && other.Movement == 3 ||
+                     car.Movement == 3 && other.Movement == 1) &&
+                    ((car.EntrySide ^ other.EntrySide) & 1) != 0 &&
+                    car.To != other.To && car.Exit != other.Exit && car.Approach != other.Approach)
+                    continue;
                 // On the city grid, right turns at different corners are
                 // disjoint. A through leader leaving the same curb lane
                 // only needs to clear the corner (8.5 m radius plus the
@@ -754,10 +776,11 @@ public partial struct VehicleTrafficSystem : ISystem
                 if (other.Approach == car.Approach)
                 {
                     if (other.ConnectorLane != car.ConnectorLane) return ThroughHold.PreviousTurn;
-                    if (car.Movement == 3)
+                    if (car.Movement == 3 || car.Movement == 1)
                     {
                         int2 lead = graph.Crossover(other.Exit), follow = graph.Crossover(car.Exit);
-                        if ((lead.x >= 0 ? lead.x : other.Exit) != (follow.x >= 0 ? follow.x : car.Exit))
+                        if ((lead.x >= 0 ? lead.x : BaseLane(ref graph, other.Exit)) !=
+                            (follow.x >= 0 ? follow.x : BaseLane(ref graph, car.Exit)))
                             return ThroughHold.FollowingMerge;
                         if (lead.x >= 0) shared = other.Exit;
                     }
@@ -784,20 +807,21 @@ public partial struct VehicleTrafficSystem : ISystem
                         // The inner left can stage alongside the priority
                         // curb right, but may not start its sweep yet. Keep
                         // space for both vehicles on the outbound road.
-                        if (!(car.Movement == 1 && car.Waiting && merge.y == other.Exit && other.Movement == 3 ||
-                            other.Movement == 1 && other.Waiting && previous.y == car.Exit && car.Movement == 3))
+                        // A right may also be the one merging into the inner
+                        // lane. Stage the left until the right's rear clears.
+                        if (!(car.Movement == 1 && car.Waiting && other.Movement == 3 ||
+                              other.Movement == 1 && other.Waiting && car.Movement == 3))
                             return ThroughHold.AdjacentMerge;
                         reserved += other.Body + Settings.MinGap + 1f;
+                        if (previous.x >= 0) shared = other.Exit;
                     }
                 }
                 // An opposing right may use the curb lane while a left is
                 // completing into the inner lane. Neither may weave on exit.
                 // A driver already at the yield point can use a real gap.
-                // Do not reserve the junction for a through car more than
-                // two seconds out, even at its maximum approach speed.
                 if (car.Movement == 2 && other.Movement == 1 && other.Waiting &&
                     other.Phase == ApproachPhase.Inside && other.Distance >= LeftHold - 0.1f &&
-                    car.ToLine > 2f * math.max(car.SpeedOrRear, Settings.CruiseSpeed) &&
+                    DistantApproach(car) &&
                     ExitWalkClear(other, signal, signal.ProtectedArms, ref active) && CanFinishLeft(other, ref active))
                     return ThroughHold.OpposingLeft;
                 if (other.Movement == 1 && !other.Waiting && car.Movement != 1 && !SeparateTurns(other, car))

@@ -106,6 +106,7 @@ public class RoadAuthoringEditor : Editor
 
         if (roadTypeProp != null) EditorGUILayout.PropertyField(roadTypeProp, new GUIContent("road type"));
         if (speedLimitProp != null) EditorGUILayout.PropertyField(speedLimitProp, new GUIContent("speed limit (km/h)"));
+        EditorGUILayout.PropertyField(serializedObject.FindProperty(nameof(RoadAuthoring.closedDirection)));
         if (appendSpacingProp != null) EditorGUILayout.PropertyField(appendSpacingProp, new GUIContent("append spacing"));
     }
 

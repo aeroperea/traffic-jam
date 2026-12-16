@@ -46,7 +46,8 @@ public sealed class RoadNetworkAuthoring : MonoBehaviour
                 !DirectionByteCodec.TryUnpack(b.DirectionKey, out var back, out var opposite) ||
                 to != opposite || from != back || ((int)to + 2) % 4 != (int)from) continue;
             for (int id = tile.FirstLane; id < tile.FirstLane + 2; ++id)
-                if (!reserved.Contains(id)) bays[id] = new AmbientBay { Value = createBay() };
+                if (!tile.Closed(roads.Lanes[id]) && !reserved.Contains(id))
+                    bays[id] = new AmbientBay { Value = createBay() };
         }
         return bays;
     }

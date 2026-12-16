@@ -221,17 +221,26 @@ public sealed partial class TrafficViewControls
                         else if (!inside && !signal.HasGrant(trip.Id) && state.Speed < 0.1f)
                         {
                             if (aspect == LightState.Red) action = "Stopped at red";
-                            else if (aspect == LightState.Green && turn != 1 &&
+                            else if (aspect == LightState.Green &&
                                 graph.Lanes[state.LaneId].Length - state.Distance < 4f)
                             {
-                                var reason = signal.HoldFor(from, state.LaneId > graph.OtherLane(state.LaneId));
+                                var reason = turn == 1 ? signal.LeftHoldFor(from) :
+                                    signal.HoldFor(from, state.LaneId > graph.OtherLane(state.LaneId));
+                                if (reason == ThroughHold.None && signal.GrantCount == JunctionSignal.MaxGrants)
+                                    reason = ThroughHold.Capacity;
                                 action = reason switch
                                 {
                                     ThroughHold.Crossing => "Yielding at the crosswalk",
+                                    ThroughHold.RedTurn => "Letting a right turn clear",
+                                    ThroughHold.PreviousTurn => "Waiting for the turn ahead",
+                                    ThroughHold.Capacity => "Intersection at capacity",
+                                    ThroughHold.SharedQueue => "Waiting in the shared lane",
                                     ThroughHold.OpposingLeft => "Letting a left turn clear",
                                     ThroughHold.CrossTraffic => "Waiting for cross traffic",
-                                    ThroughHold.MergeGap or ThroughHold.AdjacentMerge => "Waiting for a merge gap",
-                                    ThroughHold.ExitSpace or ThroughHold.BeyondExit => "Waiting for exit space",
+                                    ThroughHold.MergeGap or ThroughHold.AdjacentMerge or
+                                        ThroughHold.FollowingMerge => "Waiting for a merge gap",
+                                    ThroughHold.ExitSpace or ThroughHold.BeyondExit or
+                                        ThroughHold.FarBumper => "Waiting for exit space",
                                     _ => action
                                 };
                             }

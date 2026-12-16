@@ -39,6 +39,13 @@ public struct JunctionSignal : IComponentData
     // particular lane. Missing data protects the entire crossing.
     public byte InnerClear, CurbClear, CurbGap, InnerEntryClear, CurbEntryClear, CurbLongGap;
     uint throughHolds;
+    ushort leftHolds;
+
+    public ThroughHold LeftHoldFor(RoadDirection from) =>
+        (ThroughHold)((leftHolds >> (4 * (int)from)) & 15);
+
+    internal void RecordLeftHold(RoadDirection from, ThroughHold cause) =>
+        leftHolds |= (ushort)((int)cause << (4 * (int)from));
 
     public ThroughHold HoldFor(RoadDirection from, bool inner) =>
         (ThroughHold)((throughHolds >> (8 * (int)from + (inner ? 4 : 0))) & 15);
@@ -133,6 +140,7 @@ public struct JunctionSignal : IComponentData
     public void Advance(float dt, in TrafficSettings settings, bool entering, bool occupied)
     {
         throughHolds = 0;
+        leftHolds = 0;
         VehicleArms = 0;
         if (started == 0)
         {

@@ -75,15 +75,16 @@ static class LaneChangePath
     {
         if ((uint)index >= (uint)route.Length || index + 2 >= route.Length) return false;
         int source = route[index].LaneId, original = route[index + 1].LaneId, exit = route[index + 2].LaneId;
-        if ((uint)target >= (uint)graph.Lanes.Length || target <= source || graph.OtherLane(source) != target ||
+        if ((uint)target >= (uint)graph.Lanes.Length || graph.OtherLane(source) != target ||
+            graph.IsPocket(source) || graph.Roads[graph.Lanes[target].RoadIndex].Closed(graph.Lanes[target]) ||
             graph.IsPocket(target) || Turn(ref graph, original) != 2 || !Connects(ref graph, source, original) ||
             !Connects(ref graph, original, exit)) return false;
 
-        var inner = graph.Lanes[target];
+        var adjacent = graph.Lanes[target];
         var planned = graph.Lanes[original];
-        for (int i = 0; i < inner.SuccessorCount; ++i)
+        for (int i = 0; i < adjacent.SuccessorCount; ++i)
         {
-            int connector = graph.Successors[inner.FirstSuccessor + i];
+            int connector = graph.Successors[adjacent.FirstSuccessor + i];
             if ((uint)connector >= (uint)graph.Lanes.Length) continue;
             var through = graph.Lanes[connector];
             if (through.RoadIndex != planned.RoadIndex || through.DirectionKey != planned.DirectionKey) continue;
@@ -92,8 +93,8 @@ static class LaneChangePath
                 int candidate = graph.Successors[through.FirstSuccessor + j];
                 if ((uint)candidate >= (uint)graph.Lanes.Length ||
                     graph.Lanes[candidate].RoadIndex != graph.Lanes[exit].RoadIndex) continue;
-                // Either use the baked inner-to-curb crossover, or replace
-                // a planned curb-to-inner crossover with a normal straight.
+                // Moving earlier can replace the post-junction crossover.
+                // Otherwise require a legal return to the original route.
                 if (candidate != exit && (index + 3 >= route.Length ||
                     !Connects(ref graph, candidate, route[index + 3].LaneId))) continue;
                 if (write)
@@ -359,7 +360,7 @@ public partial struct VehicleLaneChangeSystem : ISystem
             in DynamicBuffer<RouteLane> route, float margin, float reach)
         {
             int source = car.LaneId, target = graph.OtherLane(source);
-            if (target <= source || graph.IsPocket(target) || car.RouteIndex + 2 >= route.Length ||
+            if (target < 0 || graph.IsPocket(source) || graph.IsPocket(target) || car.RouteIndex + 2 >= route.Length ||
                 !(size.Length > 0f) || size.Width > 2.9f ||
                 (car.RouteIndex > 0 && graph.Crossover(route[car.RouteIndex - 1].LaneId).x >= 0)) return;
             var lane = graph.Lanes[source];
@@ -370,6 +371,8 @@ public partial struct VehicleLaneChangeSystem : ISystem
                 LaneChangePath.Turn(ref graph, route[car.RouteIndex + 1].LaneId) != 2) return;
 
             int pocket = graph.Sibling(target);
+            int fork = graph.Sibling(source);
+            bool avoidMerge = graph.Crossover(route[car.RouteIndex + 2].LaneId).x >= 0;
             float nearest = float.PositiveInfinity;
             float targetLead = float.PositiveInfinity;
             float horizon = 0f;
@@ -379,13 +382,13 @@ public partial struct VehicleLaneChangeSystem : ISystem
                 if (other.Changing && graph.Lanes[other.Lane].DirectionKey == lane.DirectionKey) return;
                 float lead = other.Distance - car.Distance;
                 float gap = math.abs(lead) - margin - other.HalfLength;
-                if (other.Lane == source && lead > 0f && lead < nearest)
+                if ((other.Lane == source || other.Lane == fork && graph.SharesEntry(fork, source, other.Distance - other.HalfLength))
+                    && lead > 0f && lead < nearest)
                 {
                     if (gap < required) return;
                     nearest = lead;
                     float closing = car.Speed - other.Speed;
-                    blocked = other.Speed < 1f || (other.TurningRight &&
-                        (other.Speed < 3f || closing > 0.5f && gap <= 3f * closing));
+                    blocked = other.Speed < 3f || other.TurningRight && closing > 0.5f && gap <= 3f * closing;
                 }
                 if (other.Lane != target && other.Lane != pocket) continue;
                 if (lead >= 0f && other.Speed < 3f) targetLead = math.min(targetLead, lead);
@@ -399,7 +402,7 @@ public partial struct VehicleLaneChangeSystem : ISystem
                         (car.Speed + math.sqrt(car.Speed * car.Speed + 2f * math.max(0.1f, Settings.Acceleration) * required)));
                 if (gap < approach * horizon) return;
             }
-            if (!blocked || targetLead < nearest + Settings.MinGap ||
+            if ((!blocked && !avoidMerge) || targetLead < nearest + Settings.MinGap ||
                 HasPickup(target) || (pocket >= 0 && HasPickup(pocket)) ||
                 !LaneChangePath.Match(ref graph, route, car.RouteIndex, target)) return;
             Proposals.Add(lane.RoadIndex, new Proposal { Trip = trip, Target = target });

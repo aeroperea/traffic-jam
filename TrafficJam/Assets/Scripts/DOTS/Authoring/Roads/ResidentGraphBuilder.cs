@@ -156,6 +156,7 @@ public static class ResidentGraphBuilder
             for (int id = tile.FirstLane; id < tile.FirstLane + 2; ++id)
             {
                 var lane = roads.Lanes[id];
+                if (tile.Closed(lane)) continue;
                 VehiclePose.Sample(ref roads, id, lane.Length * 0.5f, out var midpoint, out var rotation);
                 float3 right = math.mul(rotation, new float3(1, 0, 0));
                 if (math.dot(building - center, right) <= 0 || lane.Length < 19.9f) continue;
@@ -224,6 +225,7 @@ public static class ResidentGraphBuilder
             for (int i = 0; i < lane.SuccessorCount; ++i)
             {
                 int next = roads.Successors[lane.FirstSuccessor + i];
+                if (roads.Roads[roads.Lanes[next].RoadIndex].Closed(roads.Lanes[next])) continue;
                 float time = current.Time + LaneSeconds(ref roads, next);
                 if (time >= seconds[next]) continue;
                 seconds[next] = time;

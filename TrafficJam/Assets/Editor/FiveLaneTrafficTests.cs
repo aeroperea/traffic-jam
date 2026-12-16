@@ -126,6 +126,26 @@ public class FiveLaneTrafficTests
     }
 
     [Test]
+    public void SlowDistantApproachDoesNotReserveAnEntireCityBlock()
+    {
+        Build(opposing: true);
+        using var query = em.CreateEntityQuery(typeof(TrafficSettings));
+        var settings = query.GetSingleton<TrafficSettings>();
+        settings.CruiseSpeed = 16;
+        em.SetComponentData(query.GetSingletonEntity(), settings);
+        var left = Add(1, 28, 4, 8, 21);
+        var through = Add(2, 28, 1, 6, 11);
+        Step();
+        em.SetComponentData(left, new VehicleState { LaneId = 8, RouteIndex = 1, Distance = 6.7f });
+        em.SetComponentData(through, new VehicleState { LaneId = 1, Distance = 4, Speed = 13 });
+        Assert.IsTrue(Step().IsWaitingTurn(1));
+        em.SetComponentData(through, new VehicleState { LaneId = 1, Distance = 4, Speed = 2 });
+        var green = Step();
+        Assert.IsTrue(green.HasGrant(1) && !green.IsWaitingTurn(1) && !green.HasGrant(2));
+        Assert.Greater(em.GetComponentData<VehicleMotionLimit>(through).TargetSpeed, 0f);
+    }
+
+    [Test]
     public void LateGreenLeftTakesTheGapBeforeADistantOpponentButWaitsForANearOne()
     {
         Build(opposing: true);
@@ -491,6 +511,44 @@ public class FiveLaneTrafficTests
         var next = Step();
         Assert.IsTrue(next.HasGrant(1) && next.HasGrant(3));
         Assert.AreEqual(3, next.RightOnRedTripId);
+    }
+
+    [Test]
+    public void CommittedCrossStreetRightDoesNotHoldTheMedianLeft()
+    {
+        Build(eastRight: true);
+        var right = Add(3, 28, 1, 7, 10);
+        em.SetComponentData(right, new VehicleState { LaneId = 7, Distance = 7, RouteIndex = 1 });
+        em.SetComponentData(light, new JunctionSignal { RoadIndex = 1, OccupantTripId = 3, RightOnRedTripId = 3 });
+        var left = Add(1, 28, 4, 8, 11);
+        var signal = Step();
+        Assert.AreEqual(3, signal.RightOnRedTripId);
+        Assert.IsTrue(signal.HasGrant(3) && signal.HasGrant(1) && !signal.IsWaitingTurn(1));
+        Assert.Greater(em.GetComponentData<VehicleMotionLimit>(left).TargetSpeed, 0f);
+    }
+
+    [Test]
+    public void LeftQueueFollowsAcrossTheSameArcBeforeALaterLaneChange()
+    {
+        Build();
+        var first = Add(1, 28, 4, 8, 14, 15);
+        em.SetComponentData(first, new VehicleState { LaneId = 8, RouteIndex = 1, Distance = 11 });
+        Add(2, 28, 4, 8, 11, 17);
+        var signal = Step();
+        Assert.IsTrue(signal.HasGrant(1) && signal.HasGrant(2));
+        Add(3, 5, 9, 15);
+        Assert.IsFalse(Step().HasGrant(2));
+    }
+
+    [Test]
+    public void LeftStagesWhenOpposingRightNeedsTheInnerLane()
+    {
+        Build(opposing: true);
+        var left = Add(1, 28, 4, 8, 11, 17);
+        Add(2, 28, 1, 7, 13, 17);
+        var signal = Step();
+        Assert.IsTrue(signal.HasGrant(2) && signal.IsWaitingTurn(1));
+        Assert.AreEqual(8.7f, em.GetComponentData<VehicleMotionLimit>(left).MaxAdvance, 0.001f);
     }
 
     [Test]

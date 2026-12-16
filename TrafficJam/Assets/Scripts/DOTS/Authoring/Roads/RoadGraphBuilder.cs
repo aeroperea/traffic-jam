@@ -43,14 +43,18 @@ public static class RoadGraphBuilder
             {
                 Center = center,
                 Type = road.roadType,
+                ClosedExitMask = road.closedDirection == RoadAxis.None ? (byte)0 :
+                    DirectionByteCodec.ToMask((RoadDirection)((int)road.closedDirection - 1)),
                 SpeedLimitKph = (ushort)road.speedLimit,
                 FirstLane = lanes.Count,
                 LaneCount = (ushort)road.Paths.Length
             };
 
+            bool matchedClosure = false;
             foreach (var path in road.Paths)
             {
                 var lane = ReadLane(road, i, path, samples, out var ends);
+                matchedClosure |= tiles[i].Closed(lane);
                 var cell = Cell(ends.Start, tolerance);
                 if (!entrances.TryGetValue(cell, out var bucket))
                     entrances.Add(cell, bucket = new List<int>());
@@ -64,6 +68,9 @@ public static class RoadGraphBuilder
                 ports.Add(ends);
                 lanes.Add(lane);
             }
+            if (road.closedDirection != RoadAxis.None && (!matchedClosure ||
+                road.closedDirection > RoadAxis.West || road.roadType != RoadAuthoring.RoadType.Straight))
+                throw new InvalidOperationException($"Choose a travel direction on a straight road for the closure on '{road.name}'.");
         }
 
         var successors = new List<int>();
@@ -115,6 +122,7 @@ public static class RoadGraphBuilder
         var exits = new List<int>();
         for (int i = 0; i < lanes.Count; ++i)
         {
+            if (tiles[lanes[i].RoadIndex].Closed(lanes[i])) continue;
             if (!incoming[i] && lanes[i].SuccessorCount > 0) starts.Add(i);
             if (incoming[i] && lanes[i].SuccessorCount == 0) exits.Add(i);
         }
@@ -127,6 +135,38 @@ public static class RoadGraphBuilder
         builder.Construct(ref graph.Successors, successors.ToArray());
         builder.Construct(ref graph.Entrances, starts.ToArray());
         builder.Construct(ref graph.Exits, exits.ToArray());
+        if (Array.Exists(tiles, tile => tile.ClosedExitMask != 0))
+        {
+            // A boundary that used to serve every exit may now be cut off.
+            // Traverse once per entrance at bake time, never per departure.
+            var reached = new int[lanes.Count];
+            var queue = new Queue<int>();
+            byte[] blocked = null;
+            for (int i = 0; i < starts.Count; ++i)
+            {
+                queue.Enqueue(starts[i]);
+                reached[starts[i]] = i + 1;
+                while (queue.Count > 0)
+                {
+                    var lane = lanes[queue.Dequeue()];
+                    for (int j = 0; j < lane.SuccessorCount; ++j)
+                    {
+                        int id = successors[lane.FirstSuccessor + j];
+                        if (reached[id] == i + 1 || tiles[lanes[id].RoadIndex].Closed(lanes[id])) continue;
+                        reached[id] = i + 1;
+                        queue.Enqueue(id);
+                    }
+                }
+                for (int j = 0; j < exits.Count; ++j)
+                {
+                    if (reached[exits[j]] == i + 1) continue;
+                    blocked ??= new byte[checked(starts.Count * exits.Count + 7) / 8];
+                    int bit = i * exits.Count + j;
+                    blocked[bit >> 3] |= (byte)(1 << (bit & 7));
+                }
+            }
+            if (blocked != null) builder.Construct(ref graph.BlockedTrips, blocked);
+        }
         graph.FiveLane = fiveLane;
         if (branches != null) builder.Construct(ref graph.TurnBranches, branches);
         if (fiveLane) builder.Construct(ref graph.CrossoverStarts, crossovers);
@@ -143,6 +183,9 @@ public static class RoadGraphBuilder
                 throw new InvalidOperationException("Choose an active straight in this network as the loop start.");
             int[] loop = TraceBlock(tile, network.loopDirection, tiles, lanes, successors, starts, branches, crossovers,
                 out graph.LoopEntrance, out graph.LoopExit);
+            foreach (int id in loop)
+                if (tiles[lanes[id].RoadIndex].Closed(lanes[id]))
+                    throw new InvalidOperationException("The selected circuit crosses a vehicle closure.");
             builder.Construct(ref graph.ClockwiseLoop, loop);
         }
         return builder.CreateBlobAssetReference<RoadGraph>(allocator);

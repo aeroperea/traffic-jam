@@ -26,6 +26,8 @@ public class RoadAuthoring : MonoBehaviour
 
     public RoadType roadType = RoadType.Straight;
     public int speedLimit = 60;
+    [Tooltip("Close all vehicle lanes heading in this world direction on a straight tile. Sidewalks stay open.")]
+    public RoadAxis closedDirection;
 
     [SerializeField] private MovePathAuthoring[] movePaths;
     public MovePathAuthoring[] Paths => movePaths;

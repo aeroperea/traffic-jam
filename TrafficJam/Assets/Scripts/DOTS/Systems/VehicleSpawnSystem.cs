@@ -221,6 +221,13 @@ public partial struct VehicleSpawnSystem : ISystem
                 int start = curb ? gates[entrance].Lane : graph.Entrances[entrance];
                 demand.NextEntrance = (demand.NextEntrance + 1) % count;
                 bool validStart = (uint)start < (uint)graph.Lanes.Length;
+                // Standalone lane-only networks have no tile metadata.
+                if (validStart && graph.Roads.Length > 0)
+                {
+                    var lane = graph.Lanes[start];
+                    validStart = (uint)lane.RoadIndex < (uint)graph.Roads.Length &&
+                        !graph.Roads[lane.RoadIndex].Closed(lane);
+                }
                 uint id = demand.LastId == uint.MaxValue ? 1 : demand.LastId + 1;
                 if (curb && validStart && Reserved(ref graph, start)) continue;
                 // Count successful departures on this approach only, independent of other queues.
@@ -266,7 +273,7 @@ public partial struct VehicleSpawnSystem : ISystem
                     if (visitor.Journey.Status != JourneyStatus.Requested) continue;
                 }
                 int destination = booked ? order.DestinationLane :
-                    viaLoop ? graph.LoopExit : SelectExit(ref graph, start, id + visitor.Journey.To);
+                    viaLoop ? graph.LoopExit : SelectExit(ref graph, entrance, start, id + visitor.Journey.To);
                 // Incoming visitors can stop in the city too. A bus or truck
                 // that cannot fit a bay keeps its through route at full size.
                 if (Planned && local && !booked && !viaLoop && id % 3 == 0)
@@ -448,10 +455,15 @@ public partial struct VehicleSpawnSystem : ISystem
         bool Reserved(ref RoadGraph graph, int lane)
         {
             if (Bumpers.ContainsKey(lane) || Bumpers.ContainsKey(~lane)) return true;
-            // A curb driver may request a pass after this snapshot. Do not
-            // materialize a deferred inner-lane departure in its path.
+            // A driver on either side may request a pass after this snapshot.
+            // Only the section with room for a sweep can affect a new start.
             int adjacent = graph.OtherLane(lane);
-            if (adjacent >= 0 && adjacent < lane && Bumpers.ContainsKey(adjacent)) return true;
+            if (adjacent >= 0 && !graph.IsPocket(adjacent))
+            {
+                foreach (float rear in Bumpers.GetValuesForKey(adjacent))
+                    if (rear < graph.Lanes[adjacent].Length - VehicleLaneChange.SweepDistance(0f) - MinGap)
+                        return true;
+            }
             int sibling = graph.Sibling(lane);
             return sibling >= 0 && (Bumpers.ContainsKey(sibling) || Bumpers.ContainsKey(~sibling));
         }
@@ -466,6 +478,7 @@ public partial struct VehicleSpawnSystem : ISystem
             using var incoming = new NativeParallelMultiHashMap<int, int>(graph.Successors.Length, Allocator.Temp);
             using var queue = new NativeList<int>(count, Allocator.Temp);
             var exits = new NativeArray<int>(count, Allocator.Temp); // exit + 1, zero for unreachable
+            var costs = new NativeArray<int2>(count, Allocator.Temp); // hops, crossovers
             var reserved = new NativeArray<byte>(count, Allocator.Temp);
             for (int id = 0; id < count; ++id)
             {
@@ -489,11 +502,22 @@ public partial struct VehicleSpawnSystem : ISystem
             for (int head = 0; head < queue.Length; ++head)
             {
                 int current = queue[head];
+                int2 cost = costs[current] + new int2(1, graph.Crossover(current).x >= 0 ? 1 : 0);
                 foreach (int previous in incoming.GetValuesForKey(current))
                 {
-                    if (exits[previous] != 0) continue;
+                    // All equal-depth choices arrive before this predecessor is popped.
+                    // Keep its chosen street, but avoid forcing a merge just because
+                    // the other lane of that exit was baked first.
+                    if (exits[previous] == 0) queue.Add(previous);
+                    else
+                    {
+                        int2 old = costs[previous];
+                        if (old.x != cost.x || old.y <= cost.y) continue;
+                        if (exits[current] != exits[previous] &&
+                            graph.OtherLane(exits[current] - 1) != exits[previous] - 1) continue;
+                    }
+                    costs[previous] = cost;
                     exits[previous] = exits[current];
-                    queue.Add(previous);
                 }
             }
             for (int i = 0; i < graph.Entrances.Length; ++i)
@@ -598,13 +622,14 @@ public partial struct VehicleSpawnSystem : ISystem
     }
 
     // Deterministic demand across all exits except the reverse lane on the entry tile.
-    static int SelectExit(ref RoadGraph graph, int start, uint tripId)
+    static int SelectExit(ref RoadGraph graph, int entrance, int start, uint tripId)
     {
         var random = Random.CreateFromIndex(tripId - 1);
         int chosen = -1, choices = 0;
         for (int i = 0; i < graph.Exits.Length; ++i)
         {
             int end = graph.Exits[i];
+            if (graph.BlockedTrip(entrance, i)) continue;
             if ((uint)end >= (uint)graph.Lanes.Length || graph.Lanes[end].RoadIndex == graph.Lanes[start].RoadIndex) continue;
             if (random.NextInt(++choices) == 0) chosen = end;
         }

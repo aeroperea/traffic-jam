@@ -6580,6 +6580,10 @@ PrefabInstance:
       propertyPath: m_Name
       value: Two Way Straight (240, 140)
       objectReference: {fileID: 0}
+    - target: {fileID: 8397741849300129879, guid: 29a3ae93ed4cb0549a88b8a4f57248ee, type: 3}
+      propertyPath: closedDirection
+      value: 3
+      objectReference: {fileID: 0}
     - target: {fileID: 8122552944929701372, guid: 29a3ae93ed4cb0549a88b8a4f57248ee, type: 3}
       propertyPath: m_LocalPosition.x
       value: 240

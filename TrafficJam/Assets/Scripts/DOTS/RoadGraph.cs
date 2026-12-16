@@ -16,6 +16,14 @@ public struct RoadGraph
     public BlobArray<int> Successors;
     public BlobArray<int> Entrances;
     public BlobArray<int> Exits;
+    // Optional bit matrix for boundary pairs cut off by a road closure.
+    public BlobArray<byte> BlockedTrips;
+
+    public bool BlockedTrip(int entrance, int exit)
+    {
+        int bit = entrance * Exits.Length + exit;
+        return BlockedTrips.Length > 0 && (BlockedTrips[bit >> 3] & (1 << (bit & 7))) != 0;
+    }
     public BlobArray<LaneChangeLink> LaneChanges;
     public bool FiveLane;
     // A crossover records its source's local ordinal plus one. The opposite
@@ -43,6 +51,22 @@ public struct RoadGraph
         return branch == int.MinValue ? -1 : math.abs(branch) - 1;
     }
 
+    // Only project a left queue onto its through neighbour while the
+    // two bodies can still share pavement. The final straight is 6 m on
+    // a short block and 9 m on a long one. In the final metre of the
+    // taper the centre lines are already over 3.1 m apart. This lets a
+    // stopped 6.6 m truck clear the adjacent lane on either layout.
+    public bool SharesEntry(int lane, int sibling, float rear)
+    {
+        if (sibling < 0) return false;
+        float length = Lanes[lane].Length;
+        if (!FiveLane) return rear < length - 10f;
+        ref var pocket = ref Lanes[IsPocket(lane) ? lane : sibling];
+        if (pocket.SampleCount < 3) return rear < length - 6f;
+        float split = pocket.Length - Samples[pocket.FirstSample + pocket.SampleCount - 2].Distance;
+        return rear < length - split - 1f;
+    }
+
     public int OtherLane(int lane)
     {
         if (!FiveLane || (uint)lane >= (uint)Lanes.Length) return -1;
@@ -68,6 +92,10 @@ public struct RoadTile
     public ushort LaneCount;
     public ushort SpeedLimitKph;
     public RoadAuthoring.RoadType Type;
+    // DirectionKey's low nibble identifies the outbound side for every
+    // variant, including a pocket or crossover whose Axis isn't cardinal.
+    public byte ClosedExitMask;
+    public bool Closed(in RoadLane lane) => (lane.DirectionKey & ClosedExitMask) != 0;
 }
 
 public enum RoadAxis : byte { None, North, East, South, West }

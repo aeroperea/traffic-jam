@@ -74,6 +74,12 @@ public partial class CrossingEntryAudit : SystemBase
         {
             var car = poses[i];
             var trip = trips[i];
+            if (trip.Status == TripStatus.Unreachable ||
+                Roads.Value.Roads[lanes[car.LaneId].RoadIndex].Closed(lanes[car.LaneId]))
+            {
+                Failure = $"Trip {trip.Id}, {trip.StartLane} to {trip.DestinationLane}, {trip.Status} on lane {car.LaneId}.";
+                return;
+            }
             if (trip.Status != TripStatus.Driving ||
                 car.Distance + 0.5f * sizes[i].Length <= lanes[car.LaneId].Length + TrafficClearanceCheck.Tolerance)
                 continue;
@@ -663,7 +669,12 @@ public sealed class CrosswalkCheck : IDisposable
                 Assert.AreEqual(3, car.Turn);
                 if (signal.GrantCount > 1) Assert.Greater(car.Progress + car.HalfLength, 0f);
             }
-            else if (signal.RightOnRedTripId != 0) Assert.IsTrue(car.Turn == 2 || car.Turn == 3);
+            else if (signal.RightOnRedTripId != 0 && car.Turn == 1)
+            {
+                var right = grants[signal.RightOnRedTripId];
+                Assert.AreNotEqual(right.To, car.To);
+                Assert.AreEqual(1, ((int)right.From ^ (int)car.From) & 1);
+            }
             if (car.Connector < 0)
                 Assert.Fail($"Road {signal.RoadIndex} granted trip {id} without a matching vehicle movement.");
             if (car.Inside)
@@ -750,12 +761,31 @@ public sealed class CrosswalkCheck : IDisposable
             }
             return math.abs(a.Progress - b.Progress) + Tolerance >= a.HalfLength + b.HalfLength + settings.MinGap;
         }
+        if (a.Turn == 1 && b.Turn == 1 && a.Approach == b.Approach)
+        {
+            int x = graph.Crossover(a.Exit).x, y = graph.Crossover(b.Exit).x;
+            int startA = x >= 0 ? x : graph.IsPocket(a.Exit) && graph.Sibling(a.Exit) >= 0 ? graph.Sibling(a.Exit) : a.Exit;
+            int startB = y >= 0 ? y : graph.IsPocket(b.Exit) && graph.Sibling(b.Exit) >= 0 ? graph.Sibling(b.Exit) : b.Exit;
+            return startA == startB && a.Connector == b.Connector && !(a.Staged && b.Staged) &&
+                math.abs(a.Progress - b.Progress) + Tolerance >= a.HalfLength + b.HalfLength + settings.MinGap;
+        }
         if (a.Approach == b.Approach || a.Exit == b.Exit)
             return !(a.Staged && b.Staged) && a.Connector == b.Connector && a.Approach == b.Approach &&
                 a.Exit == b.Exit && graph.Crossover(a.Exit).x < 0;
-        if (a.To == b.To && ((int)a.From + 2) % 4 == (int)b.From &&
-            (a.Turn == 1 && a.Staged && b.Turn == 3 && graph.Crossover(a.Exit).y == b.Exit ||
-             b.Turn == 1 && b.Staged && a.Turn == 3 && graph.Crossover(b.Exit).y == a.Exit)) return true;
+        if (a.Turn == 1 && b.Turn == 3 || b.Turn == 1 && a.Turn == 3)
+        {
+            if (((int)a.From & 1) != ((int)b.From & 1)) return a.To != b.To;
+            var left = a.Turn == 1 ? a : b;
+            var right = a.Turn == 3 ? a : b;
+            if (a.To == b.To && left.Staged)
+            {
+                var l = graph.Crossover(left.Exit);
+                var r = graph.Crossover(right.Exit);
+                int innerLane = l.x < 0 ? left.Exit : l.x;
+                int curbLane = r.x < 0 ? right.Exit : r.x;
+                if (innerLane == curbLane + 2 && graph.OtherLane(curbLane) == innerLane) return true;
+            }
+        }
         if (a.To == b.To && (graph.Crossover(a.Exit).x >= 0 || graph.Crossover(b.Exit).x >= 0 ||
             graph.Sibling(a.Exit) == b.Exit)) return false;
         if (a.From == b.From) return true; // Distinct approach lanes and independent exits.

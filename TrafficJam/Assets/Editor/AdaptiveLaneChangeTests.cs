@@ -156,6 +156,122 @@ public class AdaptiveLaneChangeTests
     }
 
     [Test]
+    public void StoppedDriverCanSkipABlockedWeaveWithoutChangingMovementOrGoal()
+    {
+        em.DestroyEntity(leader);
+        int shift = Next(through, id => graph.Value.Crossover(id).x == exit);
+        int blocked = graph.Value.OtherLane(exit);
+        var search = new VehicleRouteSearch(graph);
+        int goal = -1;
+        var path = em.GetBuffer<RouteLane>(car);
+        try
+        {
+            // Find a real off-map destination reachable from either rank.
+            for (int i = 0; i < graph.Value.Exits.Length; ++i)
+            {
+                int end = graph.Value.Exits[i];
+                if (!search.TryFind(exit, end, path) || !search.TryFind(shift, end, path)) continue;
+                goal = end;
+                break;
+            }
+            Assert.GreaterOrEqual(goal, 0);
+            path.Insert(0, new RouteLane { LaneId = through });
+            path.Insert(0, new RouteLane { LaneId = curb });
+        }
+        finally { search.Dispose(); }
+        var trip = em.GetComponentData<VehicleTrip>(car);
+        trip.DestinationLane = goal;
+        em.SetComponentData(car, trip);
+        em.SetComponentData(car, new VehicleState { LaneId = curb, Distance = 28f });
+        for (uint id = 2; id < 6; ++id) Add(id, (id - 2) * 7f + 3f, 0, blocked);
+        var routing = world.CreateSystem<VehicleRoutingSystem>();
+        routing.Update(world.Unmanaged);
+        em.CompleteAllTrackedJobs();
+        path = em.GetBuffer<RouteLane>(car);
+        Assert.AreEqual(curb, path[0].LaneId);
+        Assert.AreEqual(through, path[1].LaneId);
+        Assert.AreEqual(exit, path[2].LaneId);
+        Assert.AreEqual(goal, path[path.Length - 1].LaneId);
+    }
+
+    [Test]
+    public void LongVehicleAtTheLineFreesTheOtherQueueOnlyAfterPhysicalSeparation()
+    {
+        ref var roads = ref graph.Value;
+        int checkedLanes = 0;
+        for (int lane = 0; lane < roads.Lanes.Length; ++lane)
+        {
+            int sibling = roads.Sibling(lane);
+            if (sibling < 0) continue;
+            ++checkedLanes;
+            float length = roads.Lanes[lane].Length;
+            Assert.IsTrue(roads.SharesEntry(lane, sibling, length - 12f));
+            Assert.IsFalse(roads.SharesEntry(lane, sibling, length - RoadGraph.CityMaxLength));
+            float rear = length - 12f;
+            while (roads.SharesEntry(lane, sibling, rear)) rear += 0.01f;
+            // At first release, sweep the full-sized follower along the
+            // adjacent path in either direction of the queue interaction.
+            var leader = At(lane, rear + 3.3f);
+            for (float distance = rear - 4f; distance < roads.Lanes[sibling].Length; distance += 0.05f)
+                if (leader.Penetration(At(sibling, distance)) > TrafficClearanceCheck.Tolerance)
+                    Assert.Fail($"Shared pavement released too early at lane {lane}, rear {rear}, follower {distance}.");
+        }
+        Assert.Greater(checkedLanes, 0);
+
+        TrafficClearanceCheck.Footprint At(int id, float distance)
+        {
+            VehiclePose.Sample(ref graph.Value, id, distance, out var point, out var rotation);
+            return new TrafficClearanceCheck.Footprint(LocalTransform.FromPositionRotationScale(point, rotation, 1f),
+                new VehicleSize { Length = RoadGraph.CityMaxLength, Width = 2.45f });
+        }
+    }
+
+    [Test]
+    public void BoundaryChoicesMatchTheRouterAroundConstruction()
+    {
+        ref var roads = ref graph.Value;
+        var route = em.GetBuffer<RouteLane>(car);
+        var search = new VehicleRouteSearch(graph);
+        int blocked = 0;
+        try
+        {
+            for (int i = 0; i < roads.Entrances.Length; ++i)
+            for (int j = 0; j < roads.Exits.Length; ++j)
+            {
+                bool found = search.TryFind(roads.Entrances[i], roads.Exits[j], route);
+                Assert.AreEqual(!roads.BlockedTrip(i, j), found, $"Gate pair {i}, {j}");
+                if (!found) ++blocked;
+                foreach (var step in route)
+                {
+                    var lane = roads.Lanes[step.LaneId];
+                    Assert.IsFalse(roads.Roads[lane.RoadIndex].Closed(lane));
+                }
+            }
+            UnityEngine.Debug.Log($"CONSTRUCTION {blocked} blocked boundary pairs.");
+        }
+        finally { search.Dispose(); }
+    }
+
+    [Test]
+    public void InnerDriverAvoidsASlowQueueByTakingTheClearCurbLane()
+    {
+        em.DestroyEntity(leader);
+        em.DestroyEntity(car);
+        int innerThrough = Next(inner, id => graph.Value.Lanes[id].DirectionKey == graph.Value.Lanes[through].DirectionKey);
+        int shift = Next(innerThrough, id => graph.Value.Crossover(id).y == exit);
+        car = Add(1, 8, 8, inner, innerThrough, shift, destination);
+        Add(2, 28, 1, inner, innerThrough, graph.Value.OtherLane(exit));
+        plan.Update(world.Unmanaged);
+        Assert.IsTrue(em.GetComponentData<VehicleLaneChange>(car).Active);
+        Move(7);
+        Assert.AreEqual(curb, em.GetComponentData<VehicleState>(car).LaneId);
+        var route = em.GetBuffer<RouteLane>(car);
+        Assert.AreEqual(through, route[2].LaneId);
+        Assert.AreEqual(exit, route[3].LaneId);
+        Assert.AreEqual(destination, route[4].LaneId);
+    }
+
+    [Test]
     public void DetectsARightTurnAlreadyWaitingBeyondTheStopLine()
     {
         em.SetComponentData(leader, new VehicleState

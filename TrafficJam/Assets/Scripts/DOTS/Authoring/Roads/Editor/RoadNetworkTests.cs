@@ -185,6 +185,8 @@ public class RoadNetworkTests
             var current = new Dictionary<uint, (bool AtGoal, bool Parking, bool Loop)>();
             var stopped = new Dictionary<uint, int>();
             int exits = 0, parking = 0, laps = 0, resumed = 0;
+            var constructionTraffic = new HashSet<uint>();
+            bool captureWorks = Array.IndexOf(Environment.GetCommandLineArgs(), "-trafficCaptureViews") >= 0;
             const int minute = 60 * 8;
             bool cold = Array.IndexOf(Environment.GetCommandLineArgs(), "-trafficHeavyStart") >= 0;
             foreach (int target in cold ? new[] { 192, 24, 0 } : new[] { 160, 192, 0 })
@@ -216,6 +218,27 @@ public class RoadNetworkTests
                         var trip = em.GetComponentData<VehicleTrip>(id);
                         var state = em.GetComponentData<VehicleState>(id);
                         if (trip.Status == TripStatus.Unreachable) Assert.Fail($"Unreachable trip {trip.Id}");
+                        if (!previous.ContainsKey(trip.Id))
+                        {
+                            foreach (var step in em.GetBuffer<RouteLane>(id))
+                            {
+                                var path = graph.Value.Lanes[step.LaneId];
+                                if (graph.Value.Roads[path.RoadIndex].Closed(path))
+                                    Assert.Fail($"Trip {trip.Id} routed through construction.");
+                            }
+                        }
+                        var lane = graph.Value.Lanes[state.LaneId];
+                        var road = graph.Value.Roads[lane.RoadIndex];
+                        if (road.ClosedExitMask != 0)
+                        {
+                            if (road.Closed(lane)) Assert.Fail($"Trip {trip.Id} entered the closed lanes.");
+                            if (captureWorks && frames > 80 && state.Distance > 10f && state.Distance < 20f)
+                            {
+                                CaptureConstruction(camera, road.Center);
+                                captureWorks = false;
+                            }
+                            constructionTraffic.Add(trip.Id);
+                        }
                         bool bay = trip.StopAtCurb != 0;
                         float end = graph.Value.Lanes[trip.DestinationLane].Length * (bay ? 0.5f : 1f);
                         current.Add(trip.Id, (state.LaneId == trip.DestinationLane && state.Distance >= end - 5f,
@@ -228,6 +251,29 @@ public class RoadNetworkTests
                             hold = 0;
                         }
                         else longest = math.max(longest, ++hold);
+                        // Sample a full signal cycle for outliers. Fleet flow
+                        // alone can hide a starved approach at one junction.
+                        if (hold >= 80 * 8 && hold % (10 * 8) == 0)
+                        {
+                            var path = em.GetBuffer<RouteLane>(id);
+                            if (state.RouteIndex + 2 < path.Length)
+                            {
+                                int connector = path[state.RouteIndex + 1].LaneId;
+                                var next = graph.Value.Lanes[connector];
+                                int exit = path[state.RouteIndex + 2].LaneId;
+                                string reason = "queue";
+                                if (byRoad.TryGetValue(next.RoadIndex, out var light) &&
+                                    DirectionByteCodec.TryUnpack(next.DirectionKey, out var to, out var from))
+                                {
+                                    int turn = ((int)to - (int)from + 4) % 4;
+                                    var block = turn == 1 ? light.LeftHoldFor(from) :
+                                        light.HoldFor(from, state.LaneId > graph.Value.OtherLane(state.LaneId));
+                                    reason = $"{from} to {to} {light.Aspect(from)} {block} granted {light.HasGrant(trip.Id)}";
+                                }
+                                Debug.Log($"CAR WAIT {trip.Id} {hold / 8}s, lane {state.LaneId} at {state.Distance:F1}, " +
+                                    $"next {connector}, exit {exit}, sweep {graph.Value.Crossover(exit)}, {reason}");
+                            }
+                        }
                         stopped[trip.Id] = hold;
                     }
                     foreach (var pair in previous)
@@ -287,6 +333,8 @@ public class RoadNetworkTests
             }
             Assert.Greater(audit.Starts, 0);
             Assert.Greater(audit.RedTurns, 0);
+            Debug.Log($"CONSTRUCTION {constructionTraffic.Count} trips used the open side, no closed-lane entries.");
+            Assert.IsNotEmpty(constructionTraffic);
             Debug.Log($"CAR SAFETY {audit.Entries} vehicle entries including {audit.RedTurns} legal red turns, " +
                 $"{audit.Starts} WALK admissions verified at the fixed step, {checks.Completed} crossings observed.");
             Drag(walk, 1f);
@@ -341,7 +389,7 @@ public class RoadNetworkTests
         Assert.AreEqual(0f, Time.timeScale);
         var world = World.DefaultGameObjectInjectionWorld;
         double paused = world.Time.ElapsedTime;
-        InspectTraveller(camera, controls, world.EntityManager, false);
+        yield return InspectTraveller(camera, controls, world.EntityManager, false);
         Press(button);
         yield return null;
         Assert.IsTrue(controls.IsFlying && !camera.orthographic);
@@ -352,7 +400,7 @@ public class RoadNetworkTests
         controls.FlightStep(Vector3.forward, Vector2.zero, false, 0.1f);
         Assert.Greater(Vector3.Distance(before, camera.transform.position), 0);
         CaptureView(camera, "TrafficFlight");
-        InspectTraveller(camera, controls, world.EntityManager, true);
+        yield return InspectTraveller(camera, controls, world.EntityManager, true);
         yield return null;
         Assert.AreEqual(paused, world.Time.ElapsedTime, "The simulation advanced during paused flight.");
         Press(button);
@@ -365,11 +413,11 @@ public class RoadNetworkTests
         Debug.Log("CITY HUD slider 3x, pause, fly, map, resume and 1x passed.");
     }
 
-    static void InspectTraveller(Camera camera, TrafficViewControls controls, EntityManager em, bool pedestrian)
+    static IEnumerator InspectTraveller(Camera camera, TrafficViewControls controls, EntityManager em, bool pedestrian)
     {
         using var query = em.CreateEntityQuery(ComponentType.ReadOnly<Unity.Transforms.LocalTransform>(),
             pedestrian ? ComponentType.ReadOnly<WalkPassenger>() : ComponentType.ReadOnly<VehicleTrip>());
-        using var agents = query.ToEntityArray(Allocator.Temp);
+        using var agents = query.ToEntityArray(Allocator.TempJob);
         var original = camera.transform.position;
         var rotation = camera.transform.rotation;
         try
@@ -403,10 +451,13 @@ public class RoadNetworkTests
                 Assert.IsNotEmpty(Text("Activity"));
                 StringAssert.StartsWith("1    ", Text("Steps"));
                 Assert.IsFalse(controls.InspectAt(popup.TransformPoint(((RectTransform)popup).rect.center)));
+                // Let uGUI register the newly enabled popup for raycasts,
+                // even when the optional camera render below is disabled.
+                yield return null;
                 CaptureView(camera, pedestrian ? "TrafficInspector" : "TrafficCar");
                 Press(popup.Find("Close").GetComponent<UnityEngine.UI.Button>());
                 Assert.IsFalse(popup.gameObject.activeSelf);
-                return;
+                yield break;
             }
             Assert.Fail(pedestrian ? "Could not inspect a walking visitor." : "Could not inspect a car.");
         }
@@ -417,7 +468,8 @@ public class RoadNetworkTests
         }
     }
 
-    static void InspectDriver(Camera camera, EntityManager em, Entity driver, Entity resident)
+    static void InspectDriver(Camera camera, EntityManager em, Entity driver, Entity resident,
+        string expectedWait = null)
     {
         var controls = camera.GetComponent<TrafficViewControls>();
         var original = camera.transform.position;
@@ -432,6 +484,12 @@ public class RoadNetworkTests
             var popup = GameObject.Find("TrafficHUD/SafeArea/Inspector").transform;
             Assert.AreEqual($"Car  #{driver.Index}", popup.Find("Subject").GetComponent<UnityEngine.UI.Text>().text);
             Assert.IsTrue(popup.Find("Needs").gameObject.activeSelf);
+            if (expectedWait != null)
+            {
+                Assert.AreEqual(expectedWait, popup.Find("Activity").GetComponent<UnityEngine.UI.Text>().text);
+                CaptureView(camera, "TrafficLeftQueue");
+                return;
+            }
             var person = em.GetComponentData<ResidentState>(resident);
             string plan = popup.Find("Steps").GetComponent<UnityEngine.UI.Text>().text;
             StringAssert.StartsWith("1    ", plan);
@@ -447,6 +505,25 @@ public class RoadNetworkTests
             controls.CloseInspector();
             camera.orthographicSize = size;
             camera.transform.position = original;
+        }
+    }
+
+    static void CaptureConstruction(Camera camera, float3 center)
+    {
+        var position = camera.transform.position;
+        var rotation = camera.transform.rotation;
+        float size = camera.orthographicSize;
+        try
+        {
+            camera.transform.SetPositionAndRotation(new Vector3(center.x, position.y, center.z + 8f),
+                Quaternion.Euler(90f, 0f, 0f));
+            camera.orthographicSize = 31;
+            CaptureView(camera, "TrafficConstruction");
+        }
+        finally
+        {
+            camera.transform.SetPositionAndRotation(position, rotation);
+            camera.orthographicSize = size;
         }
     }
 
@@ -553,12 +630,16 @@ public class RoadNetworkTests
         var changedLanes = new HashSet<uint>();
         var passing = new Dictionary<uint, (int Index, int Source, int Target)>();
         int passes = 0, greenThrough = 0, stoppedOnGreen = 0;
+        int toCurb = 0;
         var holds = new int[16];
         var atLine = new int[16];
         var rightHolds = new int[16];
+        var leftHolds = new int[16];
         int greenRights = 0, stoppedRights = 0, queuedRights = 0, startingRights = 0;
+        int greenLefts = 0, stoppedLefts = 0, queuedLefts = 0, startingLefts = 0;
+        int unexplainedTurns = 0;
         int insideRights = 0, stoppedInside = 0, waitingForWalk = 0;
-        bool checkedDriver = false, checkedWage = false;
+        bool checkedDriver = false, checkedWage = false, checkedLeft = false;
         var heads = new Dictionary<int, float>();
         var stalledLaps = new List<string>();
         int queued = 0, admitted = 0, sweepBusy = 0, sweepEmpty = 0, exitBusy = 0, junctionBusy = 0, empty = 0;
@@ -667,6 +748,13 @@ public class RoadNetworkTests
                     var car = em.GetComponentData<VehicleState>(entity);
                     if (!heads.TryGetValue(car.LaneId, out float end) || car.Distance > end)
                         heads[car.LaneId] = car.Distance;
+                    // The inner lane and turn pocket have distinct IDs even
+                    // on the shared approach. Count the physical queue head.
+                    int sibling = graph.Value.Sibling(car.LaneId);
+                    if (sibling >= 0 && graph.Value.SharesEntry(car.LaneId, sibling,
+                            car.Distance - em.GetComponentData<VehicleSize>(entity).Length * 0.5f) &&
+                        (!heads.TryGetValue(sibling, out float shared) || car.Distance > shared))
+                        heads[sibling] = car.Distance;
                 }
                 foreach (var entity in vehicles)
                 {
@@ -707,6 +795,7 @@ public class RoadNetworkTests
                     starts.Add(trip.StartLane);
 
                     var lane = graph.Value.Lanes[state.LaneId];
+                    if (graph.Value.Roads[lane.RoadIndex].Closed(lane)) Assert.Fail("Vehicle entered construction.");
                     Assert.IsFalse(graph.Value.IsPocket(trip.StartLane), "Mid-fork departure");
                     Assert.AreEqual(-1, graph.Value.Crossover(trip.StartLane).x, "Mid-change departure");
                     if (graph.Value.Crossover(state.LaneId).x >= 0) changedLanes.Add(trip.Id);
@@ -715,7 +804,8 @@ public class RoadNetworkTests
                     {
                         Assert.Zero(trip.ViaLoop, "The dedicated lap must stay on its planned lanes.");
                         Assert.AreEqual(graph.Value.OtherLane(state.LaneId), change.TargetLane);
-                        Assert.Greater(change.TargetLane, state.LaneId, "Passes must move from curb to inner lane.");
+                        Assert.IsFalse(graph.Value.IsPocket(change.TargetLane), "Cannot pass via the left pocket.");
+                        Assert.AreEqual(lane.DirectionKey, graph.Value.Lanes[change.TargetLane].DirectionKey);
                         passing[trip.Id] = (state.RouteIndex, state.LaneId, change.TargetLane);
                     }
                     else if (passing.Remove(trip.Id, out var pass) && state.RouteIndex > pass.Index)
@@ -725,6 +815,7 @@ public class RoadNetworkTests
                         Assert.AreEqual(pass.Source, route[pass.Index].LaneId);
                         Assert.AreEqual(pass.Target, route[pass.Index + 1].LaneId);
                         ++passes;
+                        if (pass.Target < pass.Source) ++toCurb;
                     }
                     if (graph.Value.IsPocket(state.LaneId)) pocketTrips.Add(trip.Id);
                     var road = graph.Value.Roads[lane.RoadIndex];
@@ -777,6 +868,31 @@ public class RoadNetworkTests
                             if (byRoad.TryGetValue(next.RoadIndex, out var signal))
                             {
                                 Assert.IsTrue(DirectionByteCodec.TryUnpack(next.DirectionKey, out var to, out var from));
+                                if (signal.Allows(from) && ((int)to - (int)from + 4) % 4 == 1)
+                                {
+                                    ++greenLefts;
+                                    if (state.Speed <= 0.25f)
+                                    {
+                                        ++stoppedLefts;
+                                        if (heads[state.LaneId] > state.Distance) ++queuedLefts;
+                                        else if (signal.HasGrant(trip.Id)) ++startingLefts;
+                                        else
+                                        {
+                                            var hold = signal.LeftHoldFor(from);
+                                            if (signal.Remaining <= 0) hold = ThroughHold.Clearance;
+                                            else if (signal.GrantCount == JunctionSignal.MaxGrants) hold = ThroughHold.Capacity;
+                                            if (hold == ThroughHold.None && lane.Length - state.Distance - length * 0.5f <= 0.05f)
+                                                ++unexplainedTurns;
+                                            ++leftHolds[(int)hold];
+                                            if (!checkedLeft && hold == ThroughHold.PreviousTurn && state.Speed == 0f &&
+                                                lane.Length - state.Distance < 4f)
+                                            {
+                                                InspectDriver(camera, em, entity, Entity.Null, "Waiting for the turn ahead");
+                                                checkedLeft = true;
+                                            }
+                                        }
+                                    }
+                                }
                                 if (signal.Allows(from) && ((int)to - (int)from + 4) % 4 == 3)
                                 {
                                     ++greenRights;
@@ -790,6 +906,8 @@ public class RoadNetworkTests
                                             var hold = signal.HoldFor(from, false);
                                             if (signal.Remaining <= 0) hold = ThroughHold.Clearance;
                                             else if (signal.GrantCount == JunctionSignal.MaxGrants) hold = ThroughHold.Capacity;
+                                            if (hold == ThroughHold.None && lane.Length - state.Distance - length * 0.5f <= 0.05f)
+                                                ++unexplainedTurns;
                                             ++rightHolds[(int)hold];
                                         }
                                     }
@@ -812,7 +930,16 @@ public class RoadNetworkTests
                                             }
                                             ++holds[(int)reason];
                                             if (lane.Length - state.Distance - length * 0.5f <= 0.05f)
+                                            {
+                                                if (reason == ThroughHold.None && atLine[0] == 0)
+                                                {
+                                                    heads.TryGetValue(graph.Value.Sibling(state.LaneId), out float otherHead);
+                                                    Debug.Log($"UNEXPLAINED frame {frame}, trip {trip.Id}, lane {state.LaneId} " +
+                                                        $"at {state.Distance}/{lane.Length}, sibling head {otherHead}, " +
+                                                        $"change {change.Active}, phase {signal.Phase}, connector {route[state.RouteIndex + 1].LaneId}");
+                                                }
                                                 ++atLine[(int)reason];
+                                            }
                                         }
                                         if (heads[state.LaneId] > state.Distance) ++queued;
                                         else if (signal.HasGrant(trip.Id)) ++admitted;
@@ -909,6 +1036,13 @@ public class RoadNetworkTests
         Assert.Greater(pocketTrips.Count, 0);
         Debug.Log($"CITY THROUGH {outerThrough.Count} trips on outer throughs, {innerThrough.Count} on inner throughs, {changedLanes.Count} changed lanes between junctions.");
         Debug.Log($"CITY FLOW {passes} completed adaptive passes, {stoppedOnGreen}/{greenThrough} straight approach samples stopped on green within 15 m of the line.");
+        Debug.Log($"CITY CHANGES {toCurb} to curb, {passes - toCurb} to inner.");
+        Debug.Log($"CITY LEFTS {stoppedLefts}/{greenLefts} stopped on green within 15 m, " +
+            $"{queuedLefts} behind a leader, {startingLefts} granted.");
+        var leftCauses = new List<string>();
+        for (int i = 0; i < leftHolds.Length; ++i)
+            if (leftHolds[i] > 0) leftCauses.Add($"{(ThroughHold)i} {leftHolds[i]}");
+        Debug.Log($"CITY LEFT HOLDS {string.Join(", ", leftCauses)}");
         var causes = new List<string>();
         for (int i = 0; i < holds.Length; ++i)
             if (holds[i] > 0) causes.Add($"{(ThroughHold)i} {holds[i]}/{atLine[i]}");
@@ -920,6 +1054,8 @@ public class RoadNetworkTests
             $"{queuedRights} behind a leader, {startingRights} granted. Denials {string.Join(", ", causes)}. " +
             $"Inside {stoppedInside}/{insideRights} stopped, {waitingForWalk} yielding to walkers.");
         Assert.Zero(atLine[(int)ThroughHold.None], "A stopped lead through car was denied green without a reason.");
+        Assert.Zero(unexplainedTurns, "A stopped lead turn was denied green at the line without a reason.");
+        Assert.IsTrue(checkedLeft, "Did not inspect a stopped left turn on green.");
         Debug.Log($"CITY WAITS {queued} behind a leader, {admitted} already granted. " +
             $"Queue heads awaiting a crossover with occupied/empty lanes {sweepBusy}/{sweepEmpty}, " +
             $"occupied straight exit {exitBusy}, empty straight exit with/without other grants {junctionBusy}/{empty}.");
@@ -981,6 +1117,17 @@ public class RoadNetworkTests
         Assert.IsTrue(blob.IsCreated);
         ref var graph = ref blob.Value;
         Assert.AreEqual(84, graph.Roads.Length);
+        int closed = 0;
+        for (int i = 0; i < graph.Lanes.Length; ++i)
+        {
+            var path = graph.Lanes[i];
+            var tile = graph.Roads[path.RoadIndex];
+            bool south = tile.Center.Equals(new float3(300, 0, 180)) &&
+                path.DirectionKey == DirectionByteCodec.Pack(RoadDirection.South, RoadDirection.North);
+            Assert.AreEqual(south, tile.Closed(path));
+            if (south) ++closed;
+        }
+        Assert.GreaterOrEqual(closed, 2);
         Assert.IsTrue(graph.FiveLane);
         Assert.AreEqual(graph.Lanes.Length, graph.TurnBranches.Length);
         Assert.AreEqual(6, graph.Entrances.Length);
