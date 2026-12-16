@@ -71,11 +71,16 @@ public partial struct PedestrianRequestSystem : ISystem
             if (arm == 0 || arm > 8 || (arm & (arm - 1)) != 0 || segment.Length < 23f || segment.Length > 26.5f ||
                 !(walker.Distance >= 0f && walker.Distance <= segment.Length))
             {
-                Snapshot.Add(segment.RoadIndex, flags | arm * 0x11100);
+                Snapshot.Add(segment.RoadIndex, flags | arm * 0x1111100);
                 return;
             }
             float2 delta = segment.End.xz - segment.Start.xz;
             float direction = arm == 1 ? delta.x : arm == 2 ? -delta.y : arm == 4 ? -delta.x : delta.y;
+            if (!(math.abs(math.abs(direction) - segment.Length) < 0.1f))
+            {
+                Snapshot.Add(segment.RoadIndex, flags | arm * 0x1111100);
+                return;
+            }
             bool outward = direction > 0f;
             float across = walker.Distance - segment.Length * 0.5f;
             if (!outward) across = -across;
@@ -89,6 +94,11 @@ public partial struct PedestrianRequestSystem : ISystem
                 if (!outward || !(walker.Speed > 0f) || across + walker.Speed * 3.5f >= 4f)
                     flags |= arm << 16;
             }
+            // The incoming lanes are at -3.25 and -6.5 m. Clear a lane
+            // only AFTER the last walker has passed its centre by 2 m
+            // (1.225 m half width, 0.35 m capsule, 0.425 m margin).
+            if (outward ? across < -1.25f : across > -5.25f) flags |= arm << 20;
+            if (outward ? across < -4.5f : across > -8.5f) flags |= arm << 24;
             Snapshot.Add(segment.RoadIndex, flags);
         }
     }
@@ -107,6 +117,8 @@ public partial struct PedestrianRequestSystem : ISystem
             signal.InnerClear = (byte)(signal.OccupiedArms & ~(masks >> 8));
             signal.CurbClear = (byte)(signal.OccupiedArms & ~(masks >> 12));
             signal.CurbGap = (byte)(signal.OccupiedArms & ~(masks >> 16));
+            signal.InnerEntryClear = (byte)(signal.OccupiedArms & ~(masks >> 20));
+            signal.CurbEntryClear = (byte)(signal.OccupiedArms & ~(masks >> 24));
         }
     }
 }

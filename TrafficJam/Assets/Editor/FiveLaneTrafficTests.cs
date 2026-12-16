@@ -15,7 +15,8 @@ public class FiveLaneTrafficTests
 
     // Local ordinals 0 and 2 are the curb and inner lanes. The split adds
     // pocket 4, or the inner lane itself becomes the turn lane at a T.
-    void Build(bool terminal = false, bool parallel = false, bool opposing = false)
+    void Build(bool terminal = false, bool parallel = false, bool opposing = false, bool northbound = false,
+        bool eastRight = false)
     {
         using var builder = new BlobBuilder(Allocator.Temp);
         ref var root = ref builder.ConstructRoot<RoadGraph>();
@@ -34,9 +35,10 @@ public class FiveLaneTrafficTests
                 Length = 30, SpeedLimitKph = 36
             };
         lanes[5].DirectionKey = lanes[6].DirectionKey = DirectionByteCodec.Pack(RoadDirection.South, RoadDirection.North);
-        if (opposing) lanes[6].DirectionKey = DirectionByteCodec.Pack(RoadDirection.North, RoadDirection.South);
+        if (opposing || northbound) lanes[6].DirectionKey = DirectionByteCodec.Pack(RoadDirection.North, RoadDirection.South);
         lanes[7].DirectionKey = DirectionByteCodec.Pack(RoadDirection.West, RoadDirection.North);
         if (opposing) lanes[7].DirectionKey = DirectionByteCodec.Pack(RoadDirection.East, RoadDirection.South);
+        if (eastRight) lanes[7].DirectionKey = DirectionByteCodec.Pack(RoadDirection.North, RoadDirection.East);
         lanes[7].Length = 13.35f;
         lanes[8].DirectionKey = DirectionByteCodec.Pack(RoadDirection.East, RoadDirection.North);
         lanes[9].SuccessorCount = lanes[14].SuccessorCount = 1;
@@ -254,6 +256,46 @@ public class FiveLaneTrafficTests
         Assert.IsTrue(Step().IsWaitingTurn(1), "A fresh near-lane conflict must replace the last snapshot.");
     }
 
+    [TestCase(1, -7f, true,  false, false)]
+    [TestCase(1, -7f, false, false, true)]
+    [TestCase(1, -3f, true,  true,  false)]
+    [TestCase(1,  1f, true,  true,  true)]
+    [TestCase(4,  8f, true,  false, true)]
+    [TestCase(4,  2f, false, true,  false)]
+    public void LateWalkerClearsOnlyTheThroughLanesAlreadyPassed(int arm, float across, bool outward,
+        bool curb, bool inner)
+    {
+        Build();
+        Add(1, 28, 0, 5, 9, 15);
+        Add(2, 28, 2, 6, 11, 17);
+        float start = outward ? -11.63f : 11.63f;
+        int sign = arm == 1 ? 1 : -1;
+        using var builder = new BlobBuilder(Allocator.Temp);
+        ref var paths = ref builder.ConstructRoot<PedestrianGraph>();
+        builder.Construct(ref paths.Segments, new WalkSegment
+        {
+            RoadIndex = 1, CrosswalkMask = (byte)arm,
+            Start = new float3(sign * start, 0, sign * 12.25f),
+            End = new float3(-sign * start, 0, sign * 12.25f), Length = 23.26f
+        });
+        using var walks = builder.CreateBlobAssetReference<PedestrianGraph>(Allocator.Persistent);
+        em.SetComponentData(em.CreateEntity(typeof(PedestrianNetwork)), new PedestrianNetwork { Graph = walks });
+        var walker = em.CreateEntity(typeof(PedestrianState), typeof(LocalTransform));
+        em.SetComponentData(walker, new PedestrianState { Crossing = true, Distance = math.abs(across - start) });
+        var observe = world.CreateSystem<PedestrianRequestSystem>();
+        observe.Update(world.Unmanaged);
+        var signal = Step();
+        Assert.AreEqual(arm, signal.OccupiedArms);
+        Assert.AreEqual(curb, signal.HasGrant(1));
+        Assert.AreEqual(inner, signal.HasGrant(2));
+        Assert.IsFalse(signal.IsWaitingTurn(1) || signal.IsWaitingTurn(2));
+        // A second walker just starting the same path blocks both lanes.
+        var next = em.CreateEntity(typeof(PedestrianState), typeof(LocalTransform));
+        em.SetComponentData(next, new PedestrianState { Crossing = true, Distance = 0.5f });
+        observe.Update(world.Unmanaged);
+        Assert.Zero(Step().GrantCount);
+    }
+
     [TestCase(9)]
     [TestCase(11)]
     public void RollingMergeFollowsEitherLeaderIfItBrakesAfterAdmission(int lane)
@@ -318,18 +360,111 @@ public class FiveLaneTrafficTests
         Assert.IsTrue(signal.HasGrant(1) && signal.HasGrant(2));
     }
 
+    [TestCase(false)]
+    [TestCase(true)]
+    public void NorthboundGreenClearsBesideAWestCrosswalkAndWaitingRightTurn(bool parallel)
+    {
+        Build(parallel: parallel, northbound: true);
+        var truck = Add(1, 26.7f, 0, 7, 20);
+        em.SetComponentData(truck, new VehicleSize { Length = 6.6f, Width = 2.45f });
+        var car = Add(2, 28, 3, 6, 12);
+        var signal = em.GetComponentData<JunctionSignal>(light);
+        signal.OccupiedArms = (byte)(1 << (int)RoadDirection.West);
+        em.SetComponentData(light, signal);
+        Assert.IsTrue(Step().IsWaitingTurn(1));
+        em.SetComponentData(truck, new VehicleState { LaneId = 7, RouteIndex = 1, Distance = 5.9f });
+        signal = Step();
+        Assert.IsTrue(signal.IsWaitingTurn(1) && signal.HasGrant(2));
+        Assert.Greater(em.GetComponentData<VehicleMotionLimit>(car).TargetSpeed, 0);
+        signal.OccupiedArms |= (byte)(1 << (int)RoadDirection.North);
+        em.SetComponentData(light, signal);
+        signal = Step();
+        Assert.IsFalse(signal.HasGrant(2));
+        Assert.AreEqual(ThroughHold.Crossing, signal.HoldFor(RoadDirection.South, true));
+        Assert.Zero(em.GetComponentData<VehicleMotionLimit>(car).MaxAdvance);
+    }
+
+    [Test]
+    public void ThroughCarFollowsARightTurnAsSoonAsItsRearClearsTheLane()
+    {
+        Build();
+        var turn = Add(1, 28, 0, 7, 20);
+        var follower = Add(2, 28, 0, 5, 9, 15);
+        em.SetComponentData(turn, new VehicleState { LaneId = 7, Distance = 6.7f, RouteIndex = 1 });
+        Assert.IsFalse(Step().HasGrant(2));
+        em.SetComponentData(turn, new VehicleState { LaneId = 7, Distance = 10, RouteIndex = 1 });
+        Assert.IsTrue(Step().HasGrant(2));
+        Assert.Greater(em.GetComponentData<VehicleMotionLimit>(follower).TargetSpeed, 0);
+    }
+
+    [Test]
+    public void ACommittedRightOnRedKeepsItsIdentityBesideAnIndependentGreen()
+    {
+        Build(northbound: true, eastRight: true);
+        var right = Add(3, 28, 1, 7, 10);
+        em.SetComponentData(right, new VehicleState { LaneId = 7, Distance = 7, RouteIndex = 1 });
+        var lightState = new JunctionSignal { RoadIndex = 1, OccupantTripId = 3, RightOnRedTripId = 3 };
+        em.SetComponentData(light, lightState);
+        Add(1, 28, 0, 5, 9);
+        Add(2, 28, 3, 6, 12);
+        var signal = Step();
+        Assert.IsTrue(signal.HasGrant(1) && signal.HasGrant(3));
+        Assert.IsFalse(signal.HasGrant(2));
+        Assert.AreEqual(3, signal.RightOnRedTripId);
+        var next = Step();
+        Assert.IsTrue(next.HasGrant(1) && next.HasGrant(3));
+        Assert.AreEqual(3, next.RightOnRedTripId);
+    }
+
+    [Test]
+    public void FarApproachCannotHoldAMergeAgainstALeaderAlreadyAtTheLine()
+    {
+        Build();
+        Add(1, 4, 0, 5, 13, 17);
+        Assert.IsTrue(Step().HasGrant(1));
+        Add(2, 28, 2, 6, 11, 17);
+        var signal = Step();
+        Assert.IsTrue(signal.HasGrant(2));
+        Assert.IsFalse(signal.HasGrant(1));
+    }
+
+    [TestCase(false, 9, 13)]
+    [TestCase(true, 13, 9)]
+    [TestCase(true, 13, 13)]
+    public void SameThroughLaneCanFollowBeforeAPlannedMerge(bool parallel, int firstExit, int secondExit)
+    {
+        Build(parallel: parallel);
+        var lead = Add(1, 28, 0, 5, firstExit, firstExit == 9 ? 15 : 17);
+        em.SetComponentData(lead, new VehicleState { LaneId = 5, Distance = 12, RouteIndex = 1 });
+        var following = Add(2, 28, 0, 5, secondExit, secondExit == 9 ? 15 : 17);
+        var blockage = Add(3, 12, 9, 15);
+        Assert.IsFalse(Step().HasGrant(2));
+        em.DestroyEntity(blockage);
+        Assert.IsTrue(Step().HasGrant(2));
+        Assert.AreEqual(8.2f, em.GetComponentData<VehicleMotionLimit>(following).MaxAdvance, 0.001f);
+    }
+
     [TestCase(13, 11)]
     [TestCase(9, 14)]
     [TestCase(13, 14)]
-    public void AShiftCannotShareItsExitEvenWithAnotherThroughCar(int curbExit, int innerExit)
+    public void AdjacentMergeRequiresAStaggerAndTracksTheLeaderIfItStops(int curbExit, int innerExit)
     {
         Build();
         var first = Add(1, 28, 0, 5, curbExit);
         var second = Add(2, 28, 2, 6, innerExit);
         Assert.AreEqual(1, Step().OccupantTripId);
         Assert.AreEqual(0, em.GetComponentData<VehicleMotionLimit>(second).MaxAdvance);
-        em.SetComponentData(first, new VehicleState { LaneId = 5, RouteIndex = 1, Distance = 20 });
+        em.SetComponentData(first, new VehicleState { LaneId = 5, RouteIndex = 1, Distance = 4 });
         Assert.IsFalse(Step().HasGrant(2));
+        em.SetComponentData(first, new VehicleState { LaneId = 5, RouteIndex = 1, Distance = 14 });
+        Assert.IsTrue(Step().HasGrant(2));
+        em.SetComponentData(second, new VehicleState { LaneId = 6, RouteIndex = 1, Distance = 6 });
+        Step();
+        Assert.AreEqual(1.2f, em.GetComponentData<VehicleMotionLimit>(second).MaxAdvance, 0.001f);
+        em.SetComponentData(first, new VehicleState { LaneId = curbExit, RouteIndex = 2, Distance = 4 });
+        em.SetComponentData(second, new VehicleState { LaneId = 6, RouteIndex = 1, Distance = 26 });
+        Step();
+        Assert.LessOrEqual(em.GetComponentData<VehicleMotionLimit>(second).MaxAdvance, 1.201f);
     }
 
     [TestCase(9, 25f)]
@@ -337,11 +472,15 @@ public class FiveLaneTrafficTests
     [TestCase(15, 1.9f)]
     [TestCase(17, 1.9f)]
     [TestCase(19, 1.9f)]
-    public void BothLanesMustBeEmptyIncludingTrailingBumpers(int lane, float distance)
+    public void AStoppedLeaderOnlyBlocksAMergeWhenItConsumesTheAvailableStorage(int lane, float distance)
     {
         Build();
         var waiting = Add(1, 28, 0, 5, 13, 17);
         var blocker = Add(2, distance, lane);
+        Assert.IsTrue(Step().HasGrant(1));
+        em.SetComponentData(blocker, new VehicleState { LaneId = lane == 15 || lane == 9 ? 9 : 11, Distance = 8 });
+        var route = em.GetBuffer<RouteLane>(blocker);
+        route[0] = new RouteLane { LaneId = em.GetComponentData<VehicleState>(blocker).LaneId };
         Assert.IsFalse(Step().HasGrant(1));
         Assert.AreEqual(0, em.GetComponentData<VehicleMotionLimit>(waiting).MaxAdvance);
         em.DestroyEntity(blocker);
@@ -371,16 +510,18 @@ public class FiveLaneTrafficTests
 
     [TestCase(false)]
     [TestCase(true)]
-    public void CrossoverReservesBothLanesUntilTheRearClears(bool parallel)
+    public void StoppedCrossoverReservesBothLanesOnlyAsFarBackAsItsBumper(bool parallel)
     {
         Build(parallel: parallel);
         Add(1, 28, 0, 5, 9, 15);
         Add(2, 28, 2, 6, 11, 17);
         var shifting = Add(3, 0, 0, 5, 13, 17);
+        em.SetComponentData(shifting, new VehicleState { LaneId = 13, RouteIndex = 2, Distance = 8 });
+        Assert.AreEqual(0, Step().OccupantTripId);
         em.SetComponentData(shifting, new VehicleState { LaneId = 13, RouteIndex = 2, Distance = 27 });
-        Assert.AreEqual(0, Step().OccupantTripId);
+        Assert.AreEqual(2, Step().GrantCount);
         em.SetComponentData(shifting, new VehicleState { LaneId = 17, RouteIndex = 3, Distance = 1.9f });
-        Assert.AreEqual(0, Step().OccupantTripId);
+        Assert.AreEqual(2, Step().GrantCount);
         em.SetComponentData(shifting, new VehicleState { LaneId = 17, RouteIndex = 3, Distance = 2.1f });
         var signal = Step();
         Assert.IsTrue(signal.HasGrant(1) && signal.HasGrant(2));

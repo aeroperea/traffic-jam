@@ -4,6 +4,14 @@ using Unity.Mathematics;
 
 public enum LightState : byte { Green, Yellow, Red }
 
+// One nibble per through lane. Report the decision made by the controller
+// this tick, including reservations that aren't visible in the exit lane.
+public enum ThroughHold : byte
+{
+    None, Crossing, RedTurn, Capacity, PreviousTurn, FollowingMerge, AdjacentMerge,
+    CrossTraffic, OpposingLeft, MergeGap, FarBumper, ExitSpace, BeyondExit, Clearance, SharedQueue
+}
+
 public enum SignalPhase : byte
 {
     NorthSouthGreen, NorthSouthYellow, AllRedToEastWest,
@@ -28,8 +36,16 @@ public struct JunctionSignal : IComponentData
     const byte AllArms = NorthSouthArms | EastWestArms;
     public byte RequestedArms, OccupiedArms, VehicleArms;
     // Subsets of OccupiedArms. Only the pedestrian snapshot can clear a
-    // particular exit lane. Missing data protects the entire crossing.
-    public byte InnerClear, CurbClear, CurbGap;
+    // particular lane. Missing data protects the entire crossing.
+    public byte InnerClear, CurbClear, CurbGap, InnerEntryClear, CurbEntryClear;
+    uint throughHolds;
+
+    public ThroughHold HoldFor(RoadDirection from, bool inner) =>
+        (ThroughHold)((throughHolds >> (8 * (int)from + (inner ? 4 : 0))) & 15);
+
+    internal void RecordHold(RoadDirection from, bool inner, ThroughHold cause) =>
+        throughHolds |= (uint)cause << (8 * (int)from + (inner ? 4 : 0));
+
     public bool WalkRequested
     {
         get => RequestedArms != 0;
@@ -114,6 +130,7 @@ public struct JunctionSignal : IComponentData
 
     public void Advance(float dt, in TrafficSettings settings, bool entering, bool occupied)
     {
+        throughHolds = 0;
         VehicleArms = 0;
         if (started == 0)
         {

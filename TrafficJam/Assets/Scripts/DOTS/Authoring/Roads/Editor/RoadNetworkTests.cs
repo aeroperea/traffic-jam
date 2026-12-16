@@ -274,6 +274,8 @@ public class RoadNetworkTests
         var changedLanes = new HashSet<uint>();
         var passing = new Dictionary<uint, (int Index, int Source, int Target)>();
         int passes = 0, greenThrough = 0, stoppedOnGreen = 0;
+        var holds = new int[16];
+        var atLine = new int[16];
         var heads = new Dictionary<int, float>();
         var stalledLaps = new List<string>();
         int queued = 0, admitted = 0, sweepBusy = 0, sweepEmpty = 0, exitBusy = 0, junctionBusy = 0, empty = 0;
@@ -416,6 +418,18 @@ public class RoadNetworkTests
                                         ++stoppedOnGreen;
                                         int exit = route[state.RouteIndex + 2].LaneId;
                                         int2 sweep = graph.Value.Crossover(exit);
+                                        if (heads[state.LaneId] <= state.Distance && !signal.HasGrant(trip.Id))
+                                        {
+                                            var reason = signal.HoldFor(from, state.LaneId > graph.Value.OtherLane(state.LaneId));
+                                            if (reason == ThroughHold.None)
+                                            {
+                                                if (signal.Remaining <= 0) reason = ThroughHold.Clearance;
+                                                else if (signal.GrantCount == JunctionSignal.MaxGrants) reason = ThroughHold.Capacity;
+                                            }
+                                            ++holds[(int)reason];
+                                            if (lane.Length - state.Distance - length * 0.5f <= 0.05f)
+                                                ++atLine[(int)reason];
+                                        }
                                         if (heads[state.LaneId] > state.Distance) ++queued;
                                         else if (signal.HasGrant(trip.Id)) ++admitted;
                                         else if (sweep.x >= 0)
@@ -499,6 +513,11 @@ public class RoadNetworkTests
         Assert.Greater(pocketTrips.Count, 0);
         Debug.Log($"CITY THROUGH {outerThrough.Count} trips on outer throughs, {innerThrough.Count} on inner throughs, {changedLanes.Count} changed lanes between junctions.");
         Debug.Log($"CITY FLOW {passes} completed adaptive passes, {stoppedOnGreen}/{greenThrough} straight approach samples stopped on green within 15 m of the line.");
+        var causes = new List<string>();
+        for (int i = 0; i < holds.Length; ++i)
+            if (holds[i] > 0) causes.Add($"{(ThroughHold)i} {holds[i]}/{atLine[i]}");
+        Debug.Log("CITY HOLDS (head / at line) " + string.Join(", ", causes));
+        Assert.Zero(atLine[(int)ThroughHold.None], "A stopped lead through car was denied green without a reason.");
         Debug.Log($"CITY WAITS {queued} behind a leader, {admitted} already granted. " +
             $"Queue heads awaiting a crossover with occupied/empty lanes {sweepBusy}/{sweepEmpty}, " +
             $"occupied straight exit {exitBusy}, empty straight exit with/without other grants {junctionBusy}/{empty}.");

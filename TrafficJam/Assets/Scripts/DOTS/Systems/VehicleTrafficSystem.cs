@@ -44,7 +44,7 @@ public partial struct VehicleTrafficSystem : ISystem
     struct Occupant
     {
         public uint TripId;
-        public float Distance, HalfLength, Speed;
+        public float Distance, HalfLength;
     }
 
     enum ApproachPhase : byte { Approaching, AtLine, StoppedOnRed, Entering, Inside }
@@ -88,7 +88,7 @@ public partial struct VehicleTrafficSystem : ISystem
     {
         public FixedList128Bytes<CrossingGrant> Grants;
         public bool AllowRedStop, NorthSouthGreen;
-        public byte OccupiedArms;
+        public byte OccupiedArms, MergingArms;
 
         // Entity indices are unique within this snapshot even if a trip ID wraps.
         public bool Granted(int vehicle, int connector, out bool waiting)
@@ -191,6 +191,7 @@ public partial struct VehicleTrafficSystem : ISystem
         var limits = new LimitJob
         {
             Graph = graph, Settings = settings, DeltaTime = dt, Lanes = lanes, Bins = bins, Decisions = decisions,
+            Crossings = crossings,
             Changes = changes, ParallelLanes = parallelLanes
         };
         state.Dependency = small ? limits.Schedule(snapshot) : limits.ScheduleParallel(snapshot);
@@ -256,7 +257,7 @@ public partial struct VehicleTrafficSystem : ISystem
             // A live rebake can shorten a lane before progress consumes the seam.
             float length = graph.Lanes[car.LaneId].Length;
             int cell = Bins.Cell(math.min(car.Distance, length));
-            var occupant = new Occupant { TripId = trip.Id, Distance = car.Distance, HalfLength = half, Speed = car.Speed };
+            var occupant = new Occupant { TripId = trip.Id, Distance = car.Distance, HalfLength = half };
             Lanes.Add(Bins.Key(car.LaneId, cell), occupant);
             // Keep both queues occupied until the rear clears the taper. On a
             // short block with two opposing pockets only the final 6 m split.
@@ -279,7 +280,7 @@ public partial struct VehicleTrafficSystem : ISystem
                     // the rear corner swing. Never project past the tile end.
                     var rear = new Occupant
                     {
-                        TripId = trip.Id, Speed = car.Speed,
+                        TripId = trip.Id,
                         Distance = math.max(0f, progress - half - 1f)
                     };
                     Lanes.Add(Bins.Key(crossing.x, 0), rear);
@@ -460,13 +461,14 @@ public partial struct VehicleTrafficSystem : ISystem
         void ResolveCity(ref JunctionSignal signal)
         {
             FixedList512Bytes<Crossing> active = default, candidates = default;
-            bool entering = false, redTurn = false;
+            bool entering = false;
+            uint redTurn = 0;
             foreach (var observed in Crossings.GetValuesForKey(signal.RoadIndex))
             {
                 if (!observed.Committed) continue;
                 var car = observed;
                 entering |= car.Phase == ApproachPhase.Entering;
-                redTurn |= car.TripId == signal.RightOnRedTripId;
+                if (car.TripId == signal.RightOnRedTripId) redTurn = car.TripId;
                 car.Waiting = signal.IsWaitingTurn(car.TripId);
                 Insert(ref active, car);
             }
@@ -475,30 +477,40 @@ public partial struct VehicleTrafficSystem : ISystem
                 (signal.NorthSouth == LightState.Green || signal.EastWest == LightState.Green);
             bool allowRed = open && Settings.AllowRightOnRed;
             byte protectedArms = signal.ProtectedArms;
-            if (open && !redTurn && active.Length < JunctionSignal.MaxGrants)
+            if (open && active.Length < JunctionSignal.MaxGrants)
             {
                 foreach (var observed in Crossings.GetValuesForKey(signal.RoadIndex))
                 {
-                    if (observed.Committed || !signal.Allows(observed.From) ||
-                        (protectedArms & observed.EntryArm) != 0) continue;
+                    if (observed.Committed || !signal.Allows(observed.From)) continue;
                     if (CheckHeads && !IsFirst(Lanes, Bins, observed.Approach,
                         Graph.Value.Lanes[observed.Approach].Length, observed.Distance, observed.TripId)) continue;
                     var car = observed;
                     // Keep a safe permission until the bumper moves over the
                     // line. A distant arrival should never take a ready gap.
-                    if (signal.HasGrant(car.TripId)) car.ToLine = -1f;
+                    if (car.Phase != ApproachPhase.Approaching && signal.HasGrant(car.TripId)) car.ToLine = -1f;
                     Insert(ref candidates, car);
                 }
-                for (int i = 0; i < candidates.Length && active.Length < JunctionSignal.MaxGrants; ++i)
+                for (int i = 0; i < candidates.Length; ++i)
                 {
                     var car = candidates[i];
-                    bool turning = car.Movement != 2;
-                    if (!turning && (protectedArms & car.Arms) != 0) continue;
                     // Consider every left a yield first. Decide whether to
                     // finish it only after admitting the opposing through cars.
-                    car.Waiting = car.Movement == 1 || (protectedArms & car.Arms) != 0;
-                    if (!CanJoin(car, ref active, out float reserved) || !ExitFree(car, reserved)) continue;
-                    active.Add(car);
+                    car.Waiting = car.Movement == 1 || (car.Movement == 3 && (protectedArms & car.Arms) != 0);
+                    ThroughHold hold;
+                    if (active.Length >= JunctionSignal.MaxGrants) hold = ThroughHold.Capacity;
+                    else if (redTurn != 0 && car.Movement != 2) hold = ThroughHold.RedTurn;
+                    else if (car.Movement == 2 ? ThroughWalkBlocked(car, signal, protectedArms) :
+                        (protectedArms & car.EntryArm) != 0)
+                        hold = ThroughHold.Crossing;
+                    else
+                    {
+                        hold = JoinBlock(car, ref active, out float reserved, out int shared);
+                        if (redTurn != 0 && hold == ThroughHold.CrossTraffic) hold = ThroughHold.RedTurn;
+                        if (hold == ThroughHold.None) hold = ExitBlock(car, reserved, shared);
+                    }
+                    if (hold == ThroughHold.None) active.Add(car);
+                    else if (car.Movement == 2)
+                        signal.RecordHold(car.From, IsInner(car.Approach), hold);
                 }
                 if (active.Length == 0 && allowRed)
                 {
@@ -506,7 +518,7 @@ public partial struct VehicleTrafficSystem : ISystem
                     if (right.TripId != 0)
                     {
                         active.Add(right);
-                        redTurn = true;
+                        redTurn = right.TripId;
                     }
                 }
             }
@@ -533,9 +545,11 @@ public partial struct VehicleTrafficSystem : ISystem
                 byte arms = car.Waiting ? car.EntryArm : car.Arms;
                 if (cleared) arms &= (byte)~car.EntryArm;
                 signal.Grant(car.TripId, arms, car.Waiting, cleared);
+                if (car.Movement == 2 && Graph.Value.Crossover(car.Exit).x >= 0)
+                    decision.MergingArms |= car.EntryArm;
                 decision.Grants.Add(new CrossingGrant(car));
             }
-            if (redTurn) signal.RightOnRedTripId = signal.OccupantTripId;
+            signal.RightOnRedTripId = redTurn;
             Decisions.TryAdd(signal.RoadIndex, decision);
         }
 
@@ -553,6 +567,21 @@ public partial struct VehicleTrafficSystem : ISystem
                 --i;
             }
             cars[i] = car;
+        }
+
+        bool ThroughWalkBlocked(in Crossing car, in JunctionSignal signal, byte protectedArms)
+        {
+            int conflict = protectedArms & car.Arms;
+            if (conflict == 0) return false;
+            // Only clear a trailing pedestrian. Never race someone toward
+            // the lane, override a new WALK request or infer missing geometry.
+            int adjacent = Graph.Value.OtherLane(car.Approach);
+            if (adjacent < 0 || (signal.RequestedArms & signal.OpenArms & conflict) != 0) return true;
+            bool inner = car.Approach > adjacent;
+            int entry = inner ? signal.InnerEntryClear : signal.CurbEntryClear;
+            int exit = inner ? signal.InnerClear : signal.CurbClear;
+            int clear = (entry & car.EntryArm) | (exit & (1 << car.ExitSide));
+            return (conflict & ~clear) != 0;
         }
 
         bool ExitWalkClear(in Crossing car, in JunctionSignal signal, byte protectedArms,
@@ -607,35 +636,82 @@ public partial struct VehicleTrafficSystem : ISystem
             return pair.x < 0 || (!RearBlocks(pair.x, 0f, room) && !RearBlocks(pair.y, 0f, room));
         }
 
-        bool CanJoin(in Crossing car, ref FixedList512Bytes<Crossing> active, out float reserved)
+        bool IsInner(int id) => id > Graph.Value.OtherLane(id);
+
+        bool ClearOfThrough(in Crossing other, in Crossing through)
+        {
+            if (other.To == through.To || !other.Committed) return false;
+            // A curb right stays in its own corner. This includes a right
+            // already committed on red. Admission on red still requires a stop
+            // and an empty set of grants.
+            if (other.Movement == 3 && other.From != through.From) return true;
+            if (other.Phase != ApproachPhase.Inside || other.Waiting || other.To == through.From ||
+                other.Body > RoadGraph.CityMaxLength) return false;
+            // In the 30 m city, a perpendicular exit ends at least 8.5 m
+            // from the outer through centreline (11.75 m for the inner).
+            // Remaining arc bounds lateral displacement. Keep 5 m for the
+            // longest car's half diagonal (3.53), through half width (1.225)
+            // and a margin even if the exiting car were to stop immediately.
+            ref var lane = ref Graph.Value.Lanes[other.ConnectorLane];
+            return lane.Length - other.Distance <= (IsInner(through.Approach) ? 6.75f : 3.5f);
+        }
+
+        ThroughHold JoinBlock(in Crossing car, ref FixedList512Bytes<Crossing> active, out float reserved, out int shared)
         {
             ref var graph = ref Graph.Value;
             reserved = 0f;
+            shared = -1;
             for (int i = 0; i < active.Length; ++i)
             {
                 var other = active[i];
-                if (other.TripId == car.TripId) return false;
+                if (other.TripId == car.TripId) return ThroughHold.SharedQueue;
+                if (car.Movement == 2 && ClearOfThrough(other, car)) continue;
+                if (car.EntrySide == other.EntrySide && car.Movement == 2 && other.Movement == 2)
+                {
+                    // A planned weave starts AFTER the straight connector. On
+                    // parallel paths, only give a shared exit to a staggered
+                    // follower. LimitJob preserves this lead even under braking.
+                    int2 current = graph.Crossover(car.Exit), previous = graph.Crossover(other.Exit);
+                    int start = current.x >= 0 ? current.x : BaseLane(ref graph, car.Exit);
+                    int ahead = previous.x >= 0 ? previous.x : BaseLane(ref graph, other.Exit);
+                    if (car.Approach == other.Approach)
+                    {
+                        if (car.ConnectorLane != other.ConnectorLane || start != ahead)
+                            return ThroughHold.FollowingMerge;
+                    }
+                    else
+                    {
+                        if (start < 0 || graph.OtherLane(start) != ahead ||
+                            graph.OtherLane(car.Approach) != other.Approach)
+                            return ThroughHold.AdjacentMerge;
+                        if (current.x < 0 && previous.x < 0) continue;
+                        if (other.Phase != ApproachPhase.Inside ||
+                            other.Distance - other.Body * 0.5f <= Settings.MinGap + 1f)
+                            return ThroughHold.AdjacentMerge;
+                    }
+                    if (previous.x >= 0) shared = other.Exit;
+                    reserved += other.Body + Settings.MinGap;
+                    continue;
+                }
                 if (other.Approach == car.Approach)
                 {
-                    // Keep a stream moving on green. Every car still in the box
-                    // needs a full downstream slot, not just the queue leader.
-                    if (other.ConnectorLane != car.ConnectorLane || other.Exit != car.Exit ||
-                        graph.Crossover(car.Exit).x >= 0) return false;
+                    if (other.ConnectorLane != car.ConnectorLane) return ThroughHold.PreviousTurn;
+                    if (other.Exit != car.Exit || graph.Crossover(car.Exit).x >= 0) return ThroughHold.FollowingMerge;
                     // A second driver may round the same corner once the
                     // leader is past the yield point. Keep a single waiting
                     // space and never queue behind a staged vehicle in the box.
-                    if (car.Movement != 2 && (other.Waiting || other.Phase != ApproachPhase.Inside ||
-                        other.Distance < HoldDistance(car.Movement, graph.Lanes[car.ConnectorLane].Length, other.Body)))
-                        return false;
+                    if (other.Waiting || other.Phase != ApproachPhase.Inside ||
+                        other.Distance < HoldDistance(car.Movement, graph.Lanes[car.ConnectorLane].Length, other.Body))
+                        return ThroughHold.PreviousTurn;
                     reserved += other.Body + Settings.MinGap;
                     continue;
                 }
                 if (other.EntrySide == car.EntrySide)
                 {
-                    if (!Compatible(other, car)) return false;
+                    if (!Compatible(other, car)) return ThroughHold.AdjacentMerge;
                     continue;
                 }
-                if ((other.EntrySide ^ 2) != car.EntrySide || other.Exit == car.Exit) return false;
+                if ((other.EntrySide ^ 2) != car.EntrySide || other.Exit == car.Exit) return ThroughHold.CrossTraffic;
                 if (other.To == car.To)
                 {
                     int2 merge = graph.Crossover(car.Exit), previous = graph.Crossover(other.Exit);
@@ -646,16 +722,16 @@ public partial struct VehicleTrafficSystem : ISystem
                         // space for both vehicles on the outbound road.
                         if (!(car.Movement == 1 && car.Waiting && merge.y == other.Exit && other.Movement == 3 ||
                             other.Movement == 1 && other.Waiting && previous.y == car.Exit && car.Movement == 3))
-                            return false;
+                            return ThroughHold.AdjacentMerge;
                         reserved += other.Body + Settings.MinGap + 1f;
                     }
                 }
                 // An opposing right may use the curb lane while a left is
                 // completing into the inner lane. Neither may weave on exit.
                 if (other.Movement == 1 && !other.Waiting && car.Movement != 1 && !SeparateTurns(other, car))
-                    return false;
+                    return ThroughHold.OpposingLeft;
             }
-            return true;
+            return ThroughHold.None;
         }
 
         Crossing Pick(in JunctionSignal signal, in Crossing first, bool onRed = false)
@@ -676,7 +752,7 @@ public partial struct VehicleTrafficSystem : ISystem
                 bool keepBest = signal.HasGrant(best.TripId);
                 if ((best.TripId == 0 || (retained != keepBest ? retained : car.TripId < best.TripId)) &&
                     (!CheckHeads || IsFirst(Lanes, Bins, car.Approach, Graph.Value.Lanes[car.Approach].Length,
-                        car.Distance, car.TripId)) && ExitFree(car))
+                        car.Distance, car.TripId)) && ExitBlock(car) == ThroughHold.None)
                     best = car;
             }
             return best;
@@ -721,63 +797,65 @@ public partial struct VehicleTrafficSystem : ISystem
             int end = Bins.Cell(Graph.Value.Lanes[lane].Length);
             for (int cell = 0; cell <= end; ++cell)
                 foreach (var other in Lanes.GetValuesForKey(Bins.Key(lane, cell)))
-                    // A zero-length observation is a projected crossover
-                    // bumper. A stalled sweep keeps both entrances closed.
-                    if ((other.HalfLength == 0f && other.Speed < 1f && offset == 0f) ||
-                        offset + other.Distance - other.HalfLength <= required) return true;
+                    if (offset + other.Distance - other.HalfLength <= required) return true;
             return false;
         }
 
-        bool ClearToMerge(int lane, float required)
+        ThroughHold MergeBlock(int lane, float required)
         {
             ref var graph = ref Graph.Value;
-            if ((uint)lane >= (uint)graph.Lanes.Length) return false;
-            // The 30 m exit fits in one bin. A rolling leader is safe to
-            // follow with space for our whole body plus the lateral sweep.
-            foreach (var leader in Lanes.GetValuesForKey(Bins.Key(lane, 0)))
-                if (leader.Speed < 1f || leader.Distance - leader.HalfLength <= required + 1f) return false;
-            // A leader may already be on a downstream straight or either arm
-            // of its fork, but still project its rear into the swept lane.
+            if ((uint)lane >= (uint)graph.Lanes.Length) return ThroughHold.ExitSpace;
+            // Reserve the group and its sweep even if every leader stops.
+            // Bumpers on the next tile are measured from this exit's start.
             ref var segment = ref graph.Lanes[lane];
+            required += 1f;
+            if (segment.Length < required || RearBlocks(lane, 0f, required)) return ThroughHold.MergeGap;
+            if (segment.Length - Settings.VehicleLength * 0.5f > required) return ThroughHold.None;
             for (int i = 0; i < segment.SuccessorCount; ++i)
             {
                 int next = graph.Successors[segment.FirstSuccessor + i];
-                if ((uint)next >= (uint)graph.Lanes.Length || RearBlocks(next, 0f, 0f)) return false;
+                if ((uint)next >= (uint)graph.Lanes.Length || RearBlocks(next, segment.Length, required))
+                    return ThroughHold.FarBumper;
             }
-            return true;
+            return ThroughHold.None;
         }
 
-        bool ExitFree(in Crossing car, float reserved = 0f)
+        ThroughHold ExitBlock(in Crossing car, float reserved = 0f, int shared = -1)
         {
             ref var graph = ref Graph.Value;
             if ((uint)car.Exit >= (uint)graph.Lanes.Length || Junction(ref graph, car.Exit) ||
-                car.BeyondExit < -1 || car.BeyondExit >= graph.Lanes.Length) return false;
+                car.BeyondExit < -1 || car.BeyondExit >= graph.Lanes.Length) return ThroughHold.ExitSpace;
             if (graph.FiveLane)
             {
-                int2 crossing = graph.Crossover(car.Exit);
+                int2 crossing = graph.Crossover(shared >= 0 ? shared : car.Exit);
                 float room = car.Clearance + Settings.MinGap + reserved;
-                if (crossing.x >= 0 && (!ClearToMerge(crossing.x, room) || !ClearToMerge(crossing.y, room))) return false;
+                if (crossing.x >= 0)
+                {
+                    var block = MergeBlock(crossing.x, room);
+                    if (block == ThroughHold.None) block = MergeBlock(crossing.y, room);
+                    if (block != ThroughHold.None) return block;
+                }
             }
             // The entire car must fit beyond the connector while leaving a safe gap.
             // A long truck's rear can still occupy the first outbound tile from the second.
             float required = car.Clearance + Settings.MinGap + reserved;
-            if (RearBlocks(car.Exit, 0f, required)) return false;
+            if (RearBlocks(car.Exit, 0f, required)) return ThroughHold.ExitSpace;
 
             float length = graph.Lanes[car.Exit].Length;
-            if (car.BeyondExit < 0) return length >= required;
+            if (car.BeyondExit < 0) return length >= required ? ThroughHold.None : ThroughHold.ExitSpace;
             if (Junction(ref graph, car.BeyondExit))
             {
                 // Treat the next stop line as closed. Its leader may be taking a
                 // different turn and still have a trailer on our outbound lane.
-                if (length < required) return false;
+                if (length < required) return ThroughHold.ExitSpace;
                 int nextRoad = graph.Lanes[car.BeyondExit].RoadIndex;
                 foreach (var other in Crossings.GetValuesForKey(nextRoad))
                     if (other.Approach == car.Exit && length - other.Overhang <= car.Clearance + reserved)
-                        return false;
-                return true;
+                        return ThroughHold.BeyondExit;
+                return ThroughHold.None;
             }
             return length + graph.Lanes[car.BeyondExit].Length >= required &&
-                !RearBlocks(car.BeyondExit, length, required);
+                !RearBlocks(car.BeyondExit, length, required) ? ThroughHold.None : ThroughHold.BeyondExit;
         }
     }
 
@@ -788,6 +866,7 @@ public partial struct VehicleTrafficSystem : ISystem
         [ReadOnly] public NativeParallelMultiHashMap<int, Occupant> Lanes;
         public LaneBins Bins;
         [ReadOnly] public NativeParallelHashMap<int, JunctionDecision> Decisions;
+        [ReadOnly] public NativeParallelMultiHashMap<int, Crossing> Crossings;
         [ReadOnly] public ComponentLookup<VehicleLaneChange> Changes;
         public bool ParallelLanes;
         public TrafficSettings Settings;
@@ -815,17 +894,6 @@ public partial struct VehicleTrafficSystem : ISystem
 
             // Measure every obstacle from our centre, even across a lane boundary.
             float offset = -car.Distance;
-            if (graph.FiveLane)
-            {
-                int2 swept = graph.Crossover(car.LaneId);
-                if (swept.x >= 0)
-                {
-                    // Track both leaders even if they brake after we enter.
-                    // Arc distance slightly exceeds longitudinal distance.
-                    maxAdvance = LeaderLimit(swept.x, current.Length, offset, gap + 1f, trip.Id, car.Distance, maxAdvance);
-                    maxAdvance = LeaderLimit(swept.y, current.Length, offset, gap + 1f, trip.Id, car.Distance, maxAdvance);
-                }
-            }
             if (ParallelLanes && Changes.TryGetComponent(entity, out var change) && change.Active)
             {
                 // No longitudinal seam until the lateral sweep is complete.
@@ -864,7 +932,18 @@ public partial struct VehicleTrafficSystem : ISystem
                     if (graph.FiveLane && DirectionByteCodec.TryUnpack(segment.DirectionKey, out var exit, out var entry))
                     {
                         int turn = Turn(entry, exit);
-                        if (turn != 2)
+                        if (turn == 2 && (decision.MergingArms & (1 << (int)entry)) != 0 && i + 1 < route.Length)
+                        {
+                            bool merging = graph.Crossover(route[i + 1].LaneId).x >= 0;
+                            foreach (var other in Crossings.GetValuesForKey(segment.RoadIndex))
+                            {
+                                if (other.Phase != ApproachPhase.Inside || other.From != entry || other.To != exit ||
+                                    other.ConnectorLane == lane || offset + other.Distance <= 0f) continue;
+                                if (merging || graph.Crossover(other.Exit).x >= 0)
+                                    maxAdvance = math.min(maxAdvance, offset + other.Distance - other.Body * 0.5f - gap - 1f);
+                            }
+                        }
+                        else if (turn != 2)
                         {
                             // Slow into the bend, not to a stop at the line. For a
                             // yielding turn limit the centre along the baked arc.
@@ -875,6 +954,14 @@ public partial struct VehicleTrafficSystem : ISystem
                                 maxAdvance = offset + HoldDistance(turn, segment.Length, 2f * half);
                         }
                     }
+                }
+                // Follow both swept lanes before reaching the seam too. A
+                // leader may brake just as it leaves the straight connector.
+                int2 swept = graph.Crossover(lane);
+                if (swept.x >= 0)
+                {
+                    maxAdvance = LeaderLimit(swept.x, segment.Length, offset, gap + 1f, trip.Id, car.Distance, maxAdvance);
+                    maxAdvance = LeaderLimit(swept.y, segment.Length, offset, gap + 1f, trip.Id, car.Distance, maxAdvance);
                 }
                 maxAdvance = LeaderLimit(lane, segment.Length, offset, gap, trip.Id, car.Distance, maxAdvance);
                 if (maxAdvance < float.PositiveInfinity) break;
