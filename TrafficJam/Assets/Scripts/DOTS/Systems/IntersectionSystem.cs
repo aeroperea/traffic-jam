@@ -122,11 +122,13 @@ public struct JunctionSignal : IComponentData
     public LightState EastWest => Phase == SignalPhase.EastWestGreen ? LightState.Green :
         Phase == SignalPhase.EastWestYellow ? LightState.Yellow : LightState.Red;
 
-    public bool Allows(RoadDirection entrySide)
+    public LightState Aspect(RoadDirection entrySide)
     {
         bool ns = entrySide == RoadDirection.North || entrySide == RoadDirection.South;
-        return (ns ? NorthSouth : EastWest) == LightState.Green;
+        return ns ? NorthSouth : EastWest;
     }
+
+    public bool Allows(RoadDirection entrySide) => Aspect(entrySide) == LightState.Green;
 
     public void Advance(float dt, in TrafficSettings settings, bool entering, bool occupied)
     {

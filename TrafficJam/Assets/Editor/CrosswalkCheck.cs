@@ -50,6 +50,8 @@ public sealed class CrosswalkCheck : IDisposable
     readonly float2[,] crosswalkOffsets;
     readonly Dictionary<uint, Movement> grants = new();
     readonly HashSet<(uint Trip, int RouteIndex)> redTurns = new();
+    readonly HashSet<(uint Trip, int RouteIndex)> greenEntries = new(), yellowEntries = new(), yellowLefts = new();
+    public bool EnteredOnYellow(uint trip, int index) => yellowEntries.Contains((trip, index));
     readonly HashSet<(uint Trip, int RouteIndex)> stagedLeft = new(), stagedRight = new(), released = new();
     int maxGrants, maxInside, platoonSamples, concurrentTurns, clearedEntries, walkingBehind;
     int samples, waitingSamples, crossings, movingTogether;
@@ -476,7 +478,22 @@ public sealed class CrosswalkCheck : IDisposable
         }
         if (index <= car.RouteIndex || car.Distance + pose.HalfLength <= lanes[car.LaneId].Length + Tolerance)
             return; // Only a front bumper past the stop line establishes a new entry.
-        if (signal.Allows(from) && signal.RightOnRedTripId != trip.Id) return;
+        if (signal.RightOnRedTripId != trip.Id)
+        {
+            if (signal.Allows(from))
+            {
+                greenEntries.Add((trip.Id, index));
+                return;
+            }
+            if (signal.Aspect(from) == LightState.Yellow)
+            {
+                yellowEntries.Add((trip.Id, index));
+                if (movement.Turn == 1 && !greenEntries.Contains((trip.Id, index))) yellowLefts.Add((trip.Id, index));
+                return;
+            }
+            // A bumper seen over this line on yellow can still straddle it on red.
+            if (EnteredOnYellow(trip.Id, index)) return;
+        }
 
         bool ns = from == RoadDirection.North || from == RoadDirection.South;
         if (signal.RightOnRedTripId != trip.Id || ((int)to - (int)from + 4) % 4 != 3 ||
@@ -528,6 +545,11 @@ public sealed class CrosswalkCheck : IDisposable
 
     bool PastConflict(in Movement other, in Movement through)
     {
+        if (other.Turn == 1 && through.Turn == 2 && ((int)other.From ^ 2) == (int)through.From)
+        {
+            float diagonal = math.length(new float2(other.HalfLength, 1.225f));
+            if (through.Progress - through.HalfLength > 15f + 8.25f + diagonal) return true;
+        }
         if (through.Turn != 2 || other.To == through.To || other.Progress + other.HalfLength <= 0) return false;
         if (other.Turn == 3 && other.From != through.From) return true;
         if (other.To == through.From || other.Staged || other.Progress < 0) return false;
@@ -616,6 +638,9 @@ public sealed class CrosswalkCheck : IDisposable
             $"longest sampled all-red {maxAllRed:F3} s at 125 ms sample spacing.");
         Assert.AreEqual(16, cycled);
         Assert.GreaterOrEqual(clearances, cycled * 2);
+        UnityEngine.Debug.Log($"CITY YELLOW {yellowEntries.Count} bumpers observed across the line including " +
+            $"{yellowLefts.Count} left turns first seen entering on yellow.");
+        Assert.Greater(yellowLefts.Count, 0, "No left turns took a gap on yellow.");
         UnityEngine.Debug.Log($"CITY GRANTS peak {maxGrants} grants, {maxInside} cars inside one junction, " +
             $"{platoonSamples} through platoon samples, {concurrentTurns} alongside turns. " +
             $"Staged {stagedLeft.Count} left and {stagedRight.Count} right turns, {released.Count} observed proceeding. " +

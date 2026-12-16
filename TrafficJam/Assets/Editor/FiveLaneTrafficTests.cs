@@ -101,6 +101,68 @@ public class FiveLaneTrafficTests
         return em.GetComponentData<JunctionSignal>(light);
     }
 
+    void SetPhase(SignalPhase phase, float seconds)
+    {
+        var signal = Step();
+        signal.Phase = phase;
+        signal.Remaining = seconds;
+        em.SetComponentData(light, signal);
+    }
+
+    [TestCase(28f, 0f, 1.7f, true)] // Ready in the pocket.
+    [TestCase(21f, 6f, 1.7f, true)]
+    [TestCase(21f, 6f, 0.4f, false)]
+    [TestCase(10f, 6f, 1.7f, false)]
+    public void YellowOnlyAdmitsLeftTurnsThatCanReachTheLine(float distance, float speed, float seconds, bool expected)
+    {
+        Build(parallel: true);
+        SetPhase(SignalPhase.NorthSouthYellow, seconds);
+        var left = Add(1, distance, 4, 8, 21);
+        em.SetComponentData(left, new VehicleState { LaneId = 4, Distance = distance, Speed = speed });
+        Assert.AreEqual(expected, Step().HasGrant(1));
+        Assert.AreEqual(expected ? 6f : 0f, em.GetComponentData<VehicleMotionLimit>(left).AccelerationOverride);
+        SetPhase(SignalPhase.EastWestGreen, 12f);
+        Assert.IsFalse(Step().HasGrant(1), "An uncommitted permission must expire on red.");
+    }
+
+    [Test]
+    public void LateGreenLeftTakesTheGapBeforeADistantOpponentButWaitsForANearOne()
+    {
+        Build(opposing: true);
+        var left = Add(1, 28, 4, 8, 21);
+        var through = Add(2, 28, 1, 6, 11);
+        SetPhase(SignalPhase.NorthSouthGreen, 1f);
+        em.SetComponentData(left, new VehicleState { LaneId = 8, RouteIndex = 1, Distance = 6.7f });
+        Assert.IsTrue(Step().IsWaitingTurn(1));
+        em.SetComponentData(through, new VehicleState { LaneId = 1, Distance = 2, Speed = 6 });
+        var green = Step();
+        Assert.IsFalse(green.IsWaitingTurn(1));
+        Assert.IsTrue(green.HasGrant(1) && !green.HasGrant(2));
+    }
+
+    [Test]
+    public void YellowStillProtectsEntryAndExitAndRejectsTheOtherDirection()
+    {
+        Build(eastRight: true);
+        SetPhase(SignalPhase.NorthSouthYellow, 1.8f);
+        var left = Add(1, 28, 4, 8, 21);
+        Add(2, 28, 0, 7, 20);
+        var signal = em.GetComponentData<JunctionSignal>(light);
+        signal.OccupiedArms = 1 << (int)RoadDirection.North;
+        em.SetComponentData(light, signal);
+        Assert.AreEqual(0, Step().GrantCount);
+        signal.OccupiedArms = 1 << (int)RoadDirection.East;
+        em.SetComponentData(light, signal);
+        signal = Step();
+        Assert.IsTrue(signal.IsWaitingTurn(1) && !signal.HasGrant(2));
+        Assert.AreEqual(0f, em.GetComponentData<VehicleMotionLimit>(left).AccelerationOverride);
+        Assert.AreEqual(8.7f, em.GetComponentData<VehicleMotionLimit>(left).MaxAdvance, 0.001f);
+        signal.OccupiedArms = 0;
+        em.SetComponentData(light, signal);
+        Add(3, 3, 21);
+        Assert.AreEqual(0, Step().GrantCount, "Do not box in a turn behind a stopped car.");
+    }
+
     [TestCase(true)]
     [TestCase(false)]
     public void ThroughQueueEntersWithItsLeaderStillInsideIfTheWholeGroupFits(bool parallel)
@@ -353,6 +415,8 @@ public class FiveLaneTrafficTests
         em.SetComponentData(through, new VehicleState { LaneId = 6, RouteIndex = 1, Distance = 24 });
         Assert.IsTrue(Step().IsWaitingTurn(1));
         Assert.AreEqual(0f, em.GetComponentData<VehicleMotionLimit>(left).MaxAdvance);
+        em.SetComponentData(through, new VehicleState { LaneId = 6, RouteIndex = 1, Distance = 29.5f });
+        Assert.IsFalse(Step().IsWaitingTurn(1), "The rear is beyond the entire swept arc.");
         em.SetComponentData(through, new VehicleState { LaneId = 11, RouteIndex = 2, Distance = 3 });
         Assert.IsFalse(Step().IsWaitingTurn(1));
         Assert.Greater(em.GetComponentData<VehicleMotionLimit>(left).TargetSpeed, 0f);

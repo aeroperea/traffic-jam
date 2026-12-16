@@ -47,6 +47,8 @@ public struct RouteLane : IBufferElementData
 public struct VehicleMotionLimit : IComponentData
 {
     public float TargetSpeed, MaxAdvance;
+    // Zero uses the provider's normal acceleration. Speed and clearance caps still apply.
+    public float AccelerationOverride;
 }
 
 // One proposal per fixed tick. The progress system owns route state and the transform.

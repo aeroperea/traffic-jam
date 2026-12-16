@@ -372,10 +372,7 @@ public partial struct VehicleLaneChangeSystem : ISystem
             int pocket = graph.Sibling(target);
             float nearest = float.PositiveInfinity;
             float targetLead = float.PositiveInfinity;
-            // Include the time to pull out from rest without dividing by a
-            // stopped car's speed. Check fast rear traffic across the seam.
-            float horizon = math.max(VehicleLaneChange.Duration, 2f * required /
-                (car.Speed + math.sqrt(car.Speed * car.Speed + 2f * math.max(0.1f, Settings.Acceleration) * required)));
+            float horizon = 0f;
             bool blocked = false;
             foreach (var other in Positions.GetValuesForKey(lane.RoadIndex))
             {
@@ -394,7 +391,13 @@ public partial struct VehicleLaneChangeSystem : ISystem
                 if (lead >= 0f && other.Speed < 3f) targetLead = math.min(targetLead, lead);
                 float approach = lead >= 0f ? car.Speed - other.Speed : other.Speed - car.Speed;
                 float clearance = lead >= 0f ? required : 0f;
-                if (gap < math.max(clearance, approach * horizon)) return;
+                if (gap < clearance) return;
+                if (approach <= 0f) continue;
+                // Only a closing gap needs the time to pull out from rest.
+                if (horizon == 0f)
+                    horizon = math.max(VehicleLaneChange.Duration, 2f * required /
+                        (car.Speed + math.sqrt(car.Speed * car.Speed + 2f * math.max(0.1f, Settings.Acceleration) * required)));
+                if (gap < approach * horizon) return;
             }
             if (!blocked || targetLead < nearest + Settings.MinGap ||
                 HasPickup(target) || (pocket >= 0 && HasPickup(pocket)) ||

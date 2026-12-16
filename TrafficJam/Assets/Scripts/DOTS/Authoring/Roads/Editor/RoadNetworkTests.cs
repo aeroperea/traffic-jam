@@ -161,6 +161,7 @@ public class RoadNetworkTests
         Assert.AreEqual(0f, Time.timeScale);
         var world = World.DefaultGameObjectInjectionWorld;
         double paused = world.Time.ElapsedTime;
+        InspectTraveller(camera, controls, world.EntityManager, false);
         Press(button);
         yield return null;
         Assert.IsTrue(controls.IsFlying && !camera.orthographic);
@@ -171,6 +172,7 @@ public class RoadNetworkTests
         controls.FlightStep(Vector3.forward, Vector2.zero, false, 0.1f);
         Assert.Greater(Vector3.Distance(before, camera.transform.position), 0);
         CaptureView(camera, "TrafficFlight");
+        InspectTraveller(camera, controls, world.EntityManager, true);
         yield return null;
         Assert.AreEqual(paused, world.Time.ElapsedTime, "The simulation advanced during paused flight.");
         Press(button);
@@ -181,6 +183,91 @@ public class RoadNetworkTests
         Press(bar.Find("NormalButton").GetComponent<UnityEngine.UI.Button>());
         Assert.AreEqual(1f, Time.timeScale);
         Debug.Log("CITY HUD slider 3x, pause, fly, map, resume and 1x passed.");
+    }
+
+    static void InspectTraveller(Camera camera, TrafficViewControls controls, EntityManager em, bool pedestrian)
+    {
+        using var query = em.CreateEntityQuery(ComponentType.ReadOnly<Unity.Transforms.LocalTransform>(),
+            pedestrian ? ComponentType.ReadOnly<WalkPassenger>() : ComponentType.ReadOnly<VehicleTrip>());
+        using var agents = query.ToEntityArray(Allocator.Temp);
+        var original = camera.transform.position;
+        var rotation = camera.transform.rotation;
+        try
+        {
+            foreach (var agent in agents)
+            {
+                if (!pedestrian && em.HasComponent<VehicleRequester>(agent) &&
+                    em.GetComponentData<VehicleRequester>(agent).Value != Entity.Null) continue;
+                Vector3 position = em.GetComponentData<Unity.Transforms.LocalTransform>(agent).Position;
+                if (pedestrian)
+                {
+                    var id = em.GetComponentData<WalkPassenger>(agent).Resident;
+                    if (!em.HasComponent<ResidentState>(id)) continue;
+                    // Look down onto the sidewalk from above instead of
+                    // moving a shallow fly camera through nearby buildings.
+                    camera.transform.rotation = Quaternion.Euler(67f, 0f, 0f);
+                    camera.transform.position = position - camera.transform.forward * 12f;
+                }
+                else position.y += 0.8f;
+                var point = camera.WorldToViewportPoint(position);
+                if (point.z <= 0 || point.x < 0.2f || point.x > 0.8f || point.y < 0.2f || point.y > 0.7f) continue;
+                if (!controls.InspectAt(camera.WorldToScreenPoint(position))) continue;
+                var popup = GameObject.Find("TrafficHUD/SafeArea/Inspector").transform;
+                string Text(string name) => popup.Find(name).GetComponent<UnityEngine.UI.Text>().text;
+                if (Text("Subject") != (pedestrian ? "Pedestrian" : "Car") + $"  #{agent.Index}")
+                {
+                    controls.CloseInspector();
+                    continue;
+                }
+                Assert.AreEqual(pedestrian, popup.Find("Needs").gameObject.activeSelf);
+                Assert.IsNotEmpty(Text("Activity"));
+                StringAssert.StartsWith(pedestrian ? "1    " : "Ambient", Text("Steps"));
+                Assert.IsFalse(controls.InspectAt(popup.TransformPoint(((RectTransform)popup).rect.center)));
+                CaptureView(camera, pedestrian ? "TrafficInspector" : "TrafficCar");
+                Press(popup.Find("Close").GetComponent<UnityEngine.UI.Button>());
+                Assert.IsFalse(popup.gameObject.activeSelf);
+                return;
+            }
+            Assert.Fail(pedestrian ? "Could not inspect a walking resident." : "Could not inspect a car.");
+        }
+        finally
+        {
+            controls.CloseInspector();
+            camera.transform.SetPositionAndRotation(original, rotation);
+        }
+    }
+
+    static void InspectDriver(Camera camera, EntityManager em, Entity driver, Entity resident)
+    {
+        var controls = camera.GetComponent<TrafficViewControls>();
+        var original = camera.transform.position;
+        float size = camera.orthographicSize;
+        try
+        {
+            Vector3 p = em.GetComponentData<Unity.Transforms.LocalTransform>(driver).Position;
+            p.y += 0.8f;
+            camera.orthographicSize = 22f;
+            camera.transform.position = p - camera.transform.forward * 65f;
+            Assert.IsTrue(controls.InspectAt(camera.WorldToScreenPoint(p)));
+            var popup = GameObject.Find("TrafficHUD/SafeArea/Inspector").transform;
+            Assert.AreEqual($"Car  #{driver.Index}", popup.Find("Subject").GetComponent<UnityEngine.UI.Text>().text);
+            Assert.IsTrue(popup.Find("Needs").gameObject.activeSelf);
+            var person = em.GetComponentData<ResidentState>(resident);
+            string plan = popup.Find("Steps").GetComponent<UnityEngine.UI.Text>().text;
+            StringAssert.StartsWith("1    ", plan);
+            if (person.Goal == PersonFact.Fed && (person.Facts & PersonFact.Paid) == 0)
+            {
+                StringAssert.Contains("Work at Factory", plan);
+                StringAssert.Contains("2    Eat at", plan);
+            }
+            CaptureView(camera, "TrafficDriver");
+        }
+        finally
+        {
+            controls.CloseInspector();
+            camera.orthographicSize = size;
+            camera.transform.position = original;
+        }
     }
 
     static PointerEventData PointAt(GameObject control, Vector3 point)
@@ -197,6 +284,7 @@ public class RoadNetworkTests
 
     static void Press(UnityEngine.UI.Button button)
     {
+        Canvas.ForceUpdateCanvases();
         var rect = button.GetComponent<RectTransform>();
         var pointer = PointAt(button.gameObject, rect.TransformPoint(rect.rect.center));
         Assert.IsTrue(ExecuteEvents.Execute(button.gameObject, pointer, ExecuteEvents.pointerClickHandler));
@@ -221,6 +309,7 @@ public class RoadNetworkTests
             canvas.renderMode = RenderMode.ScreenSpaceCamera;
             canvas.worldCamera = camera;
             canvas.planeDistance = 1f;
+            camera.GetComponent<TrafficViewControls>().RefreshSelection();
             Canvas.ForceUpdateCanvases();
             camera.Render();
             RenderTexture.active = rt;
@@ -233,6 +322,7 @@ public class RoadNetworkTests
             canvas.worldCamera = worldCamera;
             canvas.planeDistance = plane;
             canvas.renderMode = mode;
+            Canvas.ForceUpdateCanvases();
             RenderTexture.active = previous;
             RenderTexture.ReleaseTemporary(rt);
             Object.Destroy(pixels);
@@ -279,6 +369,7 @@ public class RoadNetworkTests
         var rightHolds = new int[16];
         int greenRights = 0, stoppedRights = 0, queuedRights = 0, startingRights = 0;
         int insideRights = 0, stoppedInside = 0, waitingForWalk = 0;
+        bool checkedDriver = false, checkedWage = false;
         var heads = new Dictionary<int, float>();
         var stalledLaps = new List<string>();
         int queued = 0, admitted = 0, sweepBusy = 0, sweepEmpty = 0, exitBusy = 0, junctionBusy = 0, empty = 0;
@@ -333,6 +424,21 @@ public class RoadNetworkTests
                     var trip = em.GetComponentData<VehicleTrip>(entity);
                     if (trip.Status == TripStatus.Pending) continue;
                     Assert.AreEqual(TripStatus.Driving, trip.Status);
+                    if (!checkedWage && em.HasComponent<VehicleRequester>(entity))
+                    {
+                        var rider = em.GetComponentData<VehicleRequester>(entity).Value;
+                        if (em.HasComponent<ResidentState>(rider))
+                        {
+                            var person = em.GetComponentData<ResidentState>(rider);
+                            bool wage = person.Goal == PersonFact.Fed && (person.Facts & PersonFact.Paid) == 0;
+                            if (!checkedDriver || wage)
+                            {
+                                InspectDriver(camera, em, entity, rider);
+                                checkedDriver = true;
+                                checkedWage = wage;
+                            }
+                        }
+                    }
                     var state = em.GetComponentData<VehicleState>(entity);
                     var pose = em.GetComponentData<Unity.Transforms.LocalTransform>(entity);
                     if (state.Speed > 0.25f) ++moving;
@@ -474,7 +580,8 @@ public class RoadNetworkTests
                                 }
                                 if (state.Distance + 0.5f * length > lane.Length + 0.001f)
                                 {
-                                    Assert.IsTrue(signal.Allows(from) || signal.RightOnRedTripId == trip.Id,
+                                    Assert.IsTrue(signal.Allows(from) || signal.RightOnRedTripId == trip.Id ||
+                                        pedestrians.EnteredOnYellow(trip.Id, state.RouteIndex + 1),
                                         "A front bumper passed a closed signal without permission.");
                                     Assert.IsTrue(signal.HasGrant(trip.Id));
                                 }
@@ -531,6 +638,7 @@ public class RoadNetworkTests
             }
         }
         finally { Time.captureDeltaTime = originalStep; }
+        Assert.IsTrue(checkedDriver, "No resident driver could be inspected.");
 
         int finished = 0, laps = 0;
         foreach (var car in exits) if (!em.Exists(car)) ++finished;

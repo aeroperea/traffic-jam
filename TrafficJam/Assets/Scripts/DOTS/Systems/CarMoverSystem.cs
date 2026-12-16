@@ -40,7 +40,8 @@ public partial struct KinematicMovementSystem : ISystem
 
         void Execute(in VehicleState vehicle, in VehicleMotionLimit limit, ref VehicleMotion motion)
         {
-            motion = Propose(vehicle.Speed, limit.TargetSpeed, Acceleration, Braking, Delta);
+            float acceleration = limit.AccelerationOverride > 0 ? limit.AccelerationOverride : Acceleration;
+            motion = Propose(vehicle.Speed, limit.TargetSpeed, acceleration, Braking, Delta);
         }
     }
 

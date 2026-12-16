@@ -5,7 +5,7 @@ using UI = UnityEngine.UI;
 
 /// <summary>Presentation controls for the city camera. The simulation owns its fixed step.</summary>
 [RequireComponent(typeof(Camera)), DisallowMultipleComponent]
-public sealed class TrafficViewControls : MonoBehaviour
+public sealed partial class TrafficViewControls : MonoBehaviour
 {
     [SerializeField, Min(1f)] float flightSpeed = 22f;
     [SerializeField, Min(0.1f)] float mouseSensitivity = 2.5f;
@@ -38,6 +38,7 @@ public sealed class TrafficViewControls : MonoBehaviour
 
     void OnEnable()
     {
+        view = GetComponent<Camera>();
         if (!hud) BuildHud();
         hud.gameObject.SetActive(true);
         ShowSpeed(Time.timeScale);
@@ -63,6 +64,7 @@ public sealed class TrafficViewControls : MonoBehaviour
     public void ResetControls()
     {
         ReleaseMouse();
+        CloseInspector();
         SetFlyMode(false);
         if (ownsTime && Time.timeScale == displayed) Time.timeScale = previousTime;
         ownsTime = false;
@@ -156,11 +158,15 @@ public sealed class TrafficViewControls : MonoBehaviour
             ownsTime = false;
             ShowSpeed(Time.timeScale);
         }
-        if (!IsFlying || !Application.isFocused) return;
+        if (!Application.isFocused) return;
+        if (!looking && Input.GetKeyDown(KeyCode.Escape)) CloseInspector();
+        if (!looking && Input.GetMouseButtonDown(0) && !Input.GetMouseButton(1) &&
+            !(EventSystem.current && EventSystem.current.IsPointerOverGameObject()))
+            InspectAt(Input.mousePosition);
+        if (!IsFlying) return;
         if (looking && (!Input.GetMouseButton(1) || Input.GetKeyDown(KeyCode.Escape))) ReleaseMouse();
         if (Input.GetMouseButtonDown(1) && !Input.GetMouseButton(0) &&
-            !RectTransformUtility.RectangleContainsScreenPoint(toolbar, Input.mousePosition) &&
-            !RectTransformUtility.RectangleContainsScreenPoint(hint, Input.mousePosition) &&
+            !OverHud(Input.mousePosition) &&
             !(EventSystem.current && EventSystem.current.IsPointerOverGameObject()))
         {
             oldLock = Cursor.lockState;
