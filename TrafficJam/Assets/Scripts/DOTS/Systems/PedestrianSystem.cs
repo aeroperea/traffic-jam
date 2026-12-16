@@ -26,9 +26,9 @@ public partial struct PedestrianRequestSystem : ISystem
     public void OnUpdate(ref SystemState state)
     {
         int count = walkers.CalculateEntityCountWithoutFiltering();
-        // At most one byte per walker. The low nibble identifies waiting arms
-        // and the high nibble protects occupied arms through clearance.
-        var snapshot = new NativeParallelMultiHashMap<int, byte>(math.max(1, count), state.WorldUpdateAllocator);
+        // One word per crossing walker, reduced by junction. Each nibble
+        // represents the same four arms, so any conflicting walker wins.
+        var snapshot = new NativeParallelMultiHashMap<int, int>(math.max(1, count), state.WorldUpdateAllocator);
         var observed = state.Dependency;
         if (count > 0 && SystemAPI.TryGetSingleton<PedestrianNetwork>(out var network) && network.Graph.IsCreated)
         {
@@ -50,7 +50,7 @@ public partial struct PedestrianRequestSystem : ISystem
     partial struct ObserveJob : IJobEntity
     {
         [ReadOnly] public BlobAssetReference<PedestrianGraph> Graph;
-        public NativeParallelMultiHashMap<int, byte>.ParallelWriter Snapshot;
+        public NativeParallelMultiHashMap<int, int>.ParallelWriter Snapshot;
 
         void Execute(in PedestrianState walker)
         {
@@ -58,21 +58,55 @@ public partial struct PedestrianRequestSystem : ISystem
             if ((uint)walker.Node >= (uint)Graph.Value.Segments.Length) return;
             ref var segment = ref Graph.Value.Segments[walker.Node];
             if (segment.RoadIndex < 0 || !(segment.Length > 0f)) return;
-            Snapshot.Add(segment.RoadIndex, (byte)(segment.Arms << (walker.Crossing ? 4 : 0)));
+            int arm = segment.Arms;
+            if (!walker.Crossing)
+            {
+                Snapshot.Add(segment.RoadIndex, arm);
+                return;
+            }
+            int flags = arm << 4;
+            // Signed distance from the centreline toward the outgoing curb.
+            // Both tracks on a city arm are symmetric about the road centre.
+            // Other layouts and unknown sides retain full-arm protection.
+            if (arm == 0 || arm > 8 || (arm & (arm - 1)) != 0 || segment.Length < 23f || segment.Length > 26.5f ||
+                !(walker.Distance >= 0f && walker.Distance <= segment.Length))
+            {
+                Snapshot.Add(segment.RoadIndex, flags | arm * 0x11100);
+                return;
+            }
+            float2 delta = segment.End.xz - segment.Start.xz;
+            float direction = arm == 1 ? delta.x : arm == 2 ? -delta.y : arm == 4 ? -delta.x : delta.y;
+            bool outward = direction > 0f;
+            float across = walker.Distance - segment.Length * 0.5f;
+            if (!outward) across = -across;
+
+            // Include the turning body's corner swing, capsule and buffer.
+            // Someone stopped in the swept path remains a conflict.
+            if (outward ? across < 5.5f : across > -1f) flags |= arm << 8;
+            if (outward ? across < 11f : across > 4f)
+            {
+                flags |= arm << 12;
+                if (!outward || !(walker.Speed > 0f) || across + walker.Speed * 3.5f >= 4f)
+                    flags |= arm << 16;
+            }
+            Snapshot.Add(segment.RoadIndex, flags);
         }
     }
 
     [BurstCompile]
     partial struct PublishJob : IJobEntity
     {
-        [ReadOnly] public NativeParallelMultiHashMap<int, byte> Snapshot;
+        [ReadOnly] public NativeParallelMultiHashMap<int, int> Snapshot;
 
         void Execute(ref JunctionSignal signal)
         {
             int masks = 0;
             foreach (var arms in Snapshot.GetValuesForKey(signal.RoadIndex)) masks |= arms;
             signal.RequestedArms = (byte)(masks & 15);
-            signal.OccupiedArms = (byte)(masks >> 4);
+            signal.OccupiedArms = (byte)((masks >> 4) & 15);
+            signal.InnerClear = (byte)(signal.OccupiedArms & ~(masks >> 8));
+            signal.CurbClear = (byte)(signal.OccupiedArms & ~(masks >> 12));
+            signal.CurbGap = (byte)(signal.OccupiedArms & ~(masks >> 16));
         }
     }
 }

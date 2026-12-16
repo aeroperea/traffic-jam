@@ -20,13 +20,16 @@ public struct JunctionSignal : IComponentData
     // short queue on either through lane without allocating buffers per car.
     public const int MaxGrants = 7;
     FixedList32Bytes<uint> additional;
-    byte yielding, cleared;
     public float StartOffsetSeconds, Remaining;
+    byte yielding, cleared;
     public SignalPhase Phase;
     public const byte NorthSouthArms = (1 << (int)RoadDirection.North) | (1 << (int)RoadDirection.South);
     public const byte EastWestArms = (1 << (int)RoadDirection.East) | (1 << (int)RoadDirection.West);
     const byte AllArms = NorthSouthArms | EastWestArms;
     public byte RequestedArms, OccupiedArms, VehicleArms;
+    // Subsets of OccupiedArms. Only the pedestrian snapshot can clear a
+    // particular exit lane. Missing data protects the entire crossing.
+    public byte InnerClear, CurbClear, CurbGap;
     public bool WalkRequested
     {
         get => RequestedArms != 0;

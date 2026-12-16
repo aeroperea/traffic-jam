@@ -15,7 +15,8 @@ public partial struct VehicleTrafficSystem : ISystem
     // On 30 m junctions, this is where the rear clears the near walk
     // while the nose still leaves the far walk and opposing lanes free.
     const float LeftHold = 6.7f, CompactLength = 5.2f;
-    static float HoldDistance(int turn, float length) => turn == 3 ? 0.5f * length : LeftHold;
+    static float HoldDistance(int turn, float length, float body) =>
+        turn != 3 ? LeftHold : body > CompactLength ? 5.9f : 0.5f * length;
 
     // A normal 20 m tile needs one lookup. Split long lanes to avoid each
     // follower scanning its entire queue. Bound empty probes on sparse roads.
@@ -265,12 +266,24 @@ public partial struct VehicleTrafficSystem : ISystem
             if (graph.FiveLane)
             {
                 int2 crossing = graph.Crossover(car.LaneId);
+                float progress = car.Distance;
                 if (crossing.x < 0 && car.RouteIndex > 0 && car.Distance < half)
+                {
                     crossing = graph.Crossover(route[car.RouteIndex - 1].LaneId);
+                    if (crossing.x >= 0) progress += graph.Lanes[crossing.x].Length;
+                }
                 if (crossing.x >= 0 && crossing.y >= 0)
                 {
-                    Reserve(crossing.x, trip.Id);
-                    Reserve(crossing.y, trip.Id);
+                    // Project the rear into both swept lanes. One extra metre
+                    // covers the difference between arc and road distance and
+                    // the rear corner swing. Never project past the tile end.
+                    var rear = new Occupant
+                    {
+                        TripId = trip.Id, Speed = car.Speed,
+                        Distance = math.max(0f, progress - half - 1f)
+                    };
+                    Lanes.Add(Bins.Key(crossing.x, 0), rear);
+                    Lanes.Add(Bins.Key(crossing.y, 0), rear);
                 }
             }
             bool changing = false;
@@ -288,11 +301,6 @@ public partial struct VehicleTrafficSystem : ISystem
                 Publish(ref graph, entity.Index, trip.Id, car, route, half, MinGap, changing, Crossings, Bins, default);
         }
 
-        void Reserve(int lane, uint trip)
-        {
-            // Close both entrances without blocking a leader already ahead.
-            Lanes.Add(Bins.Key(lane, 0), new Occupant { TripId = trip });
-        }
     }
 
     [BurstCompile]
@@ -489,7 +497,6 @@ public partial struct VehicleTrafficSystem : ISystem
                     // Consider every left a yield first. Decide whether to
                     // finish it only after admitting the opposing through cars.
                     car.Waiting = car.Movement == 1 || (protectedArms & car.Arms) != 0;
-                    if (car.Waiting && car.Movement == 3 && car.Body > CompactLength) continue;
                     if (!CanJoin(car, ref active, out float reserved) || !ExitFree(car, reserved)) continue;
                     active.Add(car);
                 }
@@ -515,13 +522,13 @@ public partial struct VehicleTrafficSystem : ISystem
                 var car = active[i];
                 // An admitted turn owns its entry and has space downstream.
                 // It may finish on a later phase once its actual conflict clears.
-                if (car.Waiting && (protectedArms & (1 << car.ExitSide)) == 0 &&
+                if (car.Waiting && ExitWalkClear(car, signal, protectedArms, ref active) &&
                     (car.Movement != 1 || CanFinishLeft(car, ref active)))
                     car.Waiting = false;
                 // Holding a crossing behind a car can strand a walker on
                 // the very arm that vehicle is waiting to turn across.
                 float clearAfter = car.Movement == 3 && car.Body > CompactLength ? 9f :
-                    HoldDistance(car.Movement, Graph.Value.Lanes[car.ConnectorLane].Length);
+                    HoldDistance(car.Movement, Graph.Value.Lanes[car.ConnectorLane].Length, car.Body);
                 bool cleared = car.Phase == ApproachPhase.Inside && car.Distance >= clearAfter - 0.01f;
                 byte arms = car.Waiting ? car.EntryArm : car.Arms;
                 if (cleared) arms &= (byte)~car.EntryArm;
@@ -548,12 +555,50 @@ public partial struct VehicleTrafficSystem : ISystem
             cars[i] = car;
         }
 
+        bool ExitWalkClear(in Crossing car, in JunctionSignal signal, byte protectedArms,
+            ref FixedList512Bytes<Crossing> active)
+        {
+            int exit = 1 << car.ExitSide;
+            if ((protectedArms & exit) == 0) return true;
+            // New WALK requests take priority even if the first pedestrian
+            // has already passed this lane.
+            if ((signal.RequestedArms & signal.OpenArms & exit) != 0) return false;
+            if (car.Movement == 1) return (signal.InnerClear & exit) != 0;
+            if ((signal.CurbClear & exit) != 0) return true;
+
+            // Use a distant approaching walker's gap only from the pull-up
+            // point. From rest, even the longest body clears in under 3 s
+            // at 3.5 m/s² and 5.5 m/s. The walk snapshot allows 3.5 s.
+            if ((signal.CurbGap & exit) == 0 || car.Phase != ApproachPhase.Inside ||
+                car.Distance < 5.8f || Settings.Acceleration < 3.5f || Settings.CruiseSpeed < 5.5f ||
+                car.Body > RoadGraph.CityMaxLength || DeltaTime > 0.125f) return false;
+            ref var graph = ref Graph.Value;
+            ref var bend = ref graph.Lanes[car.ConnectorLane];
+            if (bend.SpeedLimitKph < 20 || bend.Length > 13.5f || (uint)car.Exit >= graph.Lanes.Length ||
+                graph.Lanes[car.Exit].SpeedLimitKph < 20 || graph.Crossover(car.Exit).x >= 0 ||
+                RearBlocks(car.Exit, 0f, car.Body + Settings.MinGap)) return false;
+            for (int i = 0; i < active.Length; ++i)
+                if (active[i].TripId != car.TripId && active[i].ConnectorLane == car.ConnectorLane) return false;
+            return true;
+        }
+
+        bool SeparateTurns(in Crossing left, in Crossing right)
+        {
+            ref var graph = ref Graph.Value;
+            if (right.Movement != 3 || right.To != left.To) return false;
+            // On a short block the next left pocket starts on the inner
+            // lane and diverges toward the median, away from the right.
+            int inner = BaseLane(ref graph, left.Exit);
+            return graph.OtherLane(right.Exit) == inner && right.Exit < inner;
+        }
+
         bool CanFinishLeft(in Crossing left, ref FixedList512Bytes<Crossing> active)
         {
             for (int i = 0; i < active.Length; ++i)
             {
                 var car = active[i];
-                if (car.EntrySide == (left.EntrySide ^ 2) && car.Movement != 1) return false;
+                if (car.EntrySide == (left.EntrySide ^ 2) && car.Movement != 1 && !SeparateTurns(left, car))
+                    return false;
             }
             // An opposing right may have cleared the box but still occupy
             // the curb lane of our planned crossover. Recheck its rear.
@@ -580,7 +625,7 @@ public partial struct VehicleTrafficSystem : ISystem
                     // leader is past the yield point. Keep a single waiting
                     // space and never queue behind a staged vehicle in the box.
                     if (car.Movement != 2 && (other.Waiting || other.Phase != ApproachPhase.Inside ||
-                        other.Distance < HoldDistance(car.Movement, graph.Lanes[car.ConnectorLane].Length)))
+                        other.Distance < HoldDistance(car.Movement, graph.Lanes[car.ConnectorLane].Length, other.Body)))
                         return false;
                     reserved += other.Body + Settings.MinGap;
                     continue;
@@ -605,9 +650,10 @@ public partial struct VehicleTrafficSystem : ISystem
                         reserved += other.Body + Settings.MinGap + 1f;
                     }
                 }
-                // A left turn staged with its wheels straight does not touch
-                // either opposing lane. A released left needs them both clear.
-                if (other.Movement == 1 && !other.Waiting && car.Movement != 1) return false;
+                // An opposing right may use the curb lane while a left is
+                // completing into the inner lane. Neither may weave on exit.
+                if (other.Movement == 1 && !other.Waiting && car.Movement != 1 && !SeparateTurns(other, car))
+                    return false;
             }
             return true;
         }
@@ -675,7 +721,10 @@ public partial struct VehicleTrafficSystem : ISystem
             int end = Bins.Cell(Graph.Value.Lanes[lane].Length);
             for (int cell = 0; cell <= end; ++cell)
                 foreach (var other in Lanes.GetValuesForKey(Bins.Key(lane, cell)))
-                    if (offset + other.Distance - other.HalfLength <= required) return true;
+                    // A zero-length observation is a projected crossover
+                    // bumper. A stalled sweep keeps both entrances closed.
+                    if ((other.HalfLength == 0f && other.Speed < 1f && offset == 0f) ||
+                        offset + other.Distance - other.HalfLength <= required) return true;
             return false;
         }
 
@@ -823,7 +872,7 @@ public partial struct VehicleTrafficSystem : ISystem
                             float allowed = cornerSpeed * cornerSpeed + 2f * brake * math.max(0f, offset);
                             if (allowed < target * target) target = math.sqrt(allowed);
                             if (granted && waiting)
-                                maxAdvance = offset + HoldDistance(turn, segment.Length);
+                                maxAdvance = offset + HoldDistance(turn, segment.Length, 2f * half);
                         }
                     }
                 }
