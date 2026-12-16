@@ -23,7 +23,9 @@ public partial class CrossingEntryAudit : SystemBase
     public BlobAssetReference<PedestrianGraph> Paths;
     public BlobAssetReference<RoadGraph> Roads;
     public int Entries => entries.Count;
-    public int RedTurns { get; private set; }
+    readonly HashSet<(uint Trip, int RouteIndex)> legalRedEntries = new();
+    public int RedTurns => legalRedEntries.Count;
+    public bool EnteredOnRed(uint trip, int index) => legalRedEntries.Contains((trip, index));
     public string Failure { get; private set; }
     public bool Entered(Entity person, int node) => crossing.TryGetValue(person, out int actual) && actual == node;
     public int Starts { get; private set; }
@@ -80,8 +82,10 @@ public partial class CrossingEntryAudit : SystemBase
                 Failure = $"Trip {trip.Id}, {trip.StartLane} to {trip.DestinationLane}, {trip.Status} on lane {car.LaneId}.";
                 return;
             }
+            // Observe the first tick beyond the line. A millimetre of
+            // footprint tolerance can miss the first step from rest.
             if (trip.Status != TripStatus.Driving ||
-                car.Distance + 0.5f * sizes[i].Length <= lanes[car.LaneId].Length + TrafficClearanceCheck.Tolerance)
+                lanes[car.LaneId].Length - car.Distance - 0.5f * sizes[i].Length >= -VehicleTrafficSystem.LineEpsilon)
                 continue;
             var route = routes[cars[i]];
             int next = car.RouteIndex + 1;
@@ -97,10 +101,11 @@ public partial class CrossingEntryAudit : SystemBase
             if (light.RightOnRedTripId != trip.Id || ((int)to - (int)from + 4) % 4 != 3 ||
                 (light.NorthSouth != LightState.Green && light.EastWest != LightState.Green))
             {
-                Failure = $"Trip {trip.Id} entered road {lane.RoadIndex} illegally on red ({from} to {to}).";
+                Failure = $"Trip {trip.Id} entered road {lane.RoadIndex} illegally on red ({from} to {to}), " +
+                    $"phase {light.Phase} remaining {light.Remaining:F3}, red grant {light.RightOnRedTripId}.";
                 return;
             }
-            ++RedTurns;
+            legalRedEntries.Add((trip.Id, next));
         }
     }
 }
@@ -141,7 +146,7 @@ public sealed class CrosswalkCheck : IDisposable
     readonly HashSet<Entity> guests = new();
     readonly HashSet<int> waitedAt = new(), finishedAt = new(), sharedAt = new();
     readonly byte[] previouslyOpen, previouslyBlocked, vehicleArms, parallelWalks;
-    readonly byte[] leftExits, rightExits;
+    readonly byte[] leftExits, rightExits, turnEntries;
     readonly ushort[] throughLanes;
     int sharedWalkSamples, independentTurns, staggered, trailingWalks;
     readonly float2[,] crosswalkOffsets;
@@ -183,6 +188,7 @@ public sealed class CrosswalkCheck : IDisposable
         parallelWalks = new byte[count];
         leftExits = new byte[count];
         rightExits = new byte[count];
+        turnEntries = new byte[count];
         throughLanes = new ushort[count];
         crosswalkOffsets = new float2[count, 4];
         CheckPaths();
@@ -298,6 +304,7 @@ public sealed class CrosswalkCheck : IDisposable
             int road = signal.RoadIndex;
             vehicleArms[road] = parallelWalks[road] = leftExits[road] = rightExits[road] = 0;
             throughLanes[road] = 0;
+            turnEntries[road] = 0;
             if (signal.Phase == SignalPhase.Walk)
                 Assert.Fail($"Road {road} entered a separate pedestrian phase.");
             CheckTiming(signal, now);
@@ -476,7 +483,11 @@ public sealed class CrosswalkCheck : IDisposable
                     }
                     ++trailingWalks;
                 }
-                if ((!left && !right && lanes == 0) || (left && across > -1f && across < 5.5f) ||
+                bool turnEntry = (turnEntries[road] & arm) != 0;
+                if (turnEntry && (!segment.SharedCorner || math.abs(across) < 11f - Tolerance ||
+                    state.Distance < segment.Length * 0.5f))
+                    Assert.Fail($"Walker {walker} still in a turning entry on road {road} at {across:F2}.");
+                if ((!left && !right && lanes == 0 && !turnEntry) || (left && across > -1f && across < 5.5f) ||
                     (right && across > 4f && across < 11f))
                     Assert.Fail($"Pedestrian {walker} in a reserved turn at {across:F2} m on arm {arm} of road {road}.");
                 if (left || right) ++sharedWalkSamples;
@@ -614,6 +625,7 @@ public sealed class CrosswalkCheck : IDisposable
         byte turnExit = (byte)(movement.Staged || movement.Turn == 2 ? 0 : 1 << (int)to);
         if (movement.Turn == 1) leftExits[lane.RoadIndex] |= turnExit;
         if (movement.Turn == 3) rightExits[lane.RoadIndex] |= turnExit;
+        if (movement.Turn != 2 && !entryCleared) turnEntries[lane.RoadIndex] |= (byte)(1 << (int)from);
         if (movement.Turn == 2)
         {
             int rank = movement.Approach - roads.Value.Roads[lanes[movement.Approach].RoadIndex].FirstLane < 2 ? 0 : 1;
@@ -621,7 +633,7 @@ public sealed class CrosswalkCheck : IDisposable
             throughLanes[lane.RoadIndex] |= (ushort)(1 << (4 * (int)to + 3 - rank));
         }
         if ((signal.VehicleArms & arms) != arms || (signal.OpenArms & arms) != 0 ||
-            (movement.Turn != 2 && (signal.OccupiedArms & arms & ~turnExit) != 0))
+            (movement.Turn != 2 && (signal.OccupiedArms & arms & ~turnExit & ~signal.TurnEntryClear) != 0))
             Assert.Fail($"Trip {trip.Id} conflicts with a protected crossing on road {lane.RoadIndex} " +
                 $"({from} to {to}, open {signal.OpenArms}, occupied {signal.OccupiedArms}).");
         // Count real simultaneous movement, excluding reservations, stops, turns and overhangs.
@@ -648,6 +660,14 @@ public sealed class CrosswalkCheck : IDisposable
             if (EnteredOnYellow(trip.Id, index)) return;
         }
 
+        // The cross street may have switched to amber since a legal right
+        // started. Only the fixed-step record of this exact entry can prove it.
+        if (signal.RightOnRedTripId == trip.Id && movement.Turn == 3 &&
+            audit != null && audit.EnteredOnRed(trip.Id, index))
+        {
+            redTurns.Add((trip.Id, index));
+            return;
+        }
         bool ns = from == RoadDirection.North || from == RoadDirection.South;
         if (signal.RightOnRedTripId != trip.Id || ((int)to - (int)from + 4) % 4 != 3 ||
             (ns ? signal.NorthSouth : signal.EastWest) != LightState.Red ||

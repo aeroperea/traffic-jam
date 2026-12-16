@@ -4759,7 +4759,7 @@ MonoBehaviour:
   - {fileID: 1646179191866811591, guid: 7be55f8955159c9498032289a59e2dd4, type: 3}
   - {fileID: 6509396799067124126, guid: 477995dd60e05f7458f2bd1f3f4487ab, type: 3}
   - {fileID: 2399797752591457024, guid: 22334296b7705e84e931af173e9cb49c, type: 3}
-  maxVehicles: 192
+  maxVehicles: 384
   distributedTarget: 160
   localParking: 1
   spawnInterval: 0.25

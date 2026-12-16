@@ -109,20 +109,110 @@ public class FiveLaneTrafficTests
         em.SetComponentData(light, signal);
     }
 
-    [TestCase(28f, 0f, 1.7f, true)] // Ready in the pocket.
+    [Test]
+    public void TwoMovingStreamsDoNotForceAClearGreenToStopAtSeven()
+    {
+        Build(parallel: true);
+        for (int i = 0; i < 8; i++)
+        {
+            int rank = i % 2;
+            var vehicle = Add((uint)i + 1, 28, 2 * rank, 5 + rank, 9 + 2 * rank, 15 + 2 * rank);
+            em.SetComponentData(vehicle, new VehicleState
+            {
+                LaneId = 5 + rank, RouteIndex = 1, Distance = 5 + 7 * (i / 2), Speed = 8
+            });
+        }
+        var next = Add(9, 28, 0, 5, 9, 15);
+        var signal = Step();
+        Assert.AreEqual(9, signal.GrantCount);
+        Assert.IsTrue(signal.HasGrant(9));
+        Assert.Greater(em.GetComponentData<VehicleMotionLimit>(next).MaxAdvance, 0);
+    }
+
+    void BeginYellow(float seconds)
+    {
+        using var query = em.CreateEntityQuery(typeof(TrafficSettings));
+        var settings = query.GetSingleton<TrafficSettings>();
+        settings.YellowSeconds = seconds;
+        em.SetComponentData(query.GetSingletonEntity(), settings);
+        SetPhase(SignalPhase.NorthSouthGreen, 0f);
+    }
+
+    [Test]
+    public void CommittedBumperDoesNotCreateAClosedGreenOnTheParallelLane()
+    {
+        Build();
+        BeginYellow(2f);
+        Add(1, 29, 0, 5, 9, 15);
+        var rolling = Add(2, 23, 2, 6, 11, 17);
+        em.SetComponentData(rolling, new VehicleState { LaneId = 2, Distance = 23, Speed = 8 });
+        var signal = Step();
+        Assert.AreEqual(SignalPhase.NorthSouthYellow, signal.Phase);
+        Assert.IsTrue(signal.HasGrant(1) && signal.HasGrant(2));
+    }
+
+    [Test]
+    public void TransientGreenBlockEasesOffEarlyAndClearsWithoutAStop()
+    {
+        Build();
+        var rolling = Add(1, 20, 0, 5, 9, 15);
+        em.SetComponentData(rolling, new VehicleState { LaneId = 0, Distance = 20, Speed = 9 });
+        var leader = Add(2, 5, 9, 15);
+        Assert.IsFalse(Step().HasGrant(1));
+        var limit = em.GetComponentData<VehicleMotionLimit>(rolling);
+        Assert.AreEqual(8f, limit.MaxAdvance);
+        Assert.AreEqual(math.sqrt(2f * 3.5f * 8f), limit.TargetSpeed, 0.001f);
+        em.SetComponentData(leader, new VehicleState { LaneId = 9, Distance = 11, Speed = 6 });
+        Assert.IsTrue(Step().HasGrant(1));
+        Assert.AreEqual(10f, em.GetComponentData<VehicleMotionLimit>(rolling).TargetSpeed);
+    }
+
+    [TestCase(28f, 0f, 1.7f, false)] // Still behind the line. Do not launch on amber.
+    [TestCase(28f, 2f, 1.7f, true)]
     [TestCase(21f, 6f, 1.7f, true)]
     [TestCase(21f, 6f, 0.4f, false)]
     [TestCase(10f, 6f, 1.7f, false)]
     public void YellowOnlyAdmitsLeftTurnsThatCanReachTheLine(float distance, float speed, float seconds, bool expected)
     {
         Build(parallel: true);
-        SetPhase(SignalPhase.NorthSouthYellow, seconds);
+        BeginYellow(seconds);
         var left = Add(1, distance, 4, 8, 21);
         em.SetComponentData(left, new VehicleState { LaneId = 4, Distance = distance, Speed = speed });
         Assert.AreEqual(expected, Step().HasGrant(1));
         Assert.AreEqual(expected ? 6f : 0f, em.GetComponentData<VehicleMotionLimit>(left).AccelerationOverride);
         SetPhase(SignalPhase.EastWestGreen, 12f);
         Assert.IsFalse(Step().HasGrant(1), "An uncommitted permission must expire on red.");
+    }
+
+    [TestCase(0, 5, 9, 18f, 8f, true)] // Rolling, no pre-existing grant.
+    [TestCase(0, 5, 9, 10f, 8f, false)] // Can stop comfortably.
+    [TestCase(0, 7, 20, 23f, 5f, true)]
+    [TestCase(0, 7, 20, 28f, 0f, false)]
+    public void AmberDecisionIsMadeOnceOnTheApproach(int lane, int connector, int exit,
+        float distance, float speed, bool go)
+    {
+        Build();
+        BeginYellow(2f);
+        var vehicle = Add(1, distance, lane, connector, exit);
+        em.SetComponentData(vehicle, new VehicleState { LaneId = lane, Distance = distance, Speed = speed });
+        Assert.AreEqual(go, Step().HasGrant(1));
+        em.SetComponentData(vehicle, new VehicleState { LaneId = lane, Distance = 27, Speed = 3 });
+        Assert.AreEqual(go, Step().HasGrant(1), "Do not relaunch halfway through yellow.");
+    }
+
+    [TestCase(0f, false)]
+    [TestCase(3f, false)]
+    [TestCase(9f, true)]
+    public void GreenThroughReadsADischargingExitButNeverBorrowsStationarySpace(float speed, bool expected)
+    {
+        Build();
+        var car = Add(1, 28, 0, 5, 9, 15);
+        var other = Add(2, 5, 9, 15);
+        em.SetComponentData(other, new VehicleState { LaneId = 9, Distance = 5, Speed = speed });
+        Assert.AreEqual(expected, Step().HasGrant(1));
+        Assert.AreEqual(expected, em.GetComponentData<VehicleMotionLimit>(car).MaxAdvance > 0f);
+        em.SetComponentData(other, new VehicleState { LaneId = 9, Distance = 5 });
+        Assert.IsFalse(Step().HasGrant(1));
     }
 
     [Test]
@@ -164,13 +254,16 @@ public class FiveLaneTrafficTests
     public void YellowStillProtectsEntryAndExitAndRejectsTheOtherDirection()
     {
         Build(eastRight: true);
-        SetPhase(SignalPhase.NorthSouthYellow, 1.8f);
+        BeginYellow(1.8f);
         var left = Add(1, 28, 4, 8, 21);
+        em.SetComponentData(left, new VehicleState { LaneId = 4, Distance = 28, Speed = 3 });
         Add(2, 28, 0, 7, 20);
         var signal = em.GetComponentData<JunctionSignal>(light);
         signal.OccupiedArms = 1 << (int)RoadDirection.North;
         em.SetComponentData(light, signal);
         Assert.AreEqual(0, Step().GrantCount);
+        signal.Phase = SignalPhase.NorthSouthGreen;
+        signal.Remaining = 0f;
         signal.OccupiedArms = 1 << (int)RoadDirection.East;
         em.SetComponentData(light, signal);
         signal = Step();
@@ -348,6 +441,34 @@ public class FiveLaneTrafficTests
                 Assert.AreEqual(x == -6f, Step().IsWaitingTurn(1), "A longer gap is needed at the start of the bend.");
             }
         }
+    }
+
+    [TestCase(0, 7, 20)]
+    [TestCase(4, 8, 21)]
+    public void TurnWaitsForTheLastWalkerInTheRoadButNotForTheFarSidewalk(int entry, int turn, int exit)
+    {
+        Build();
+        Add(1, 28, entry, turn, exit);
+        using var builder = new BlobBuilder(Allocator.Temp);
+        ref var paths = ref builder.ConstructRoot<PedestrianGraph>();
+        builder.Construct(ref paths.Segments, new WalkSegment
+        {
+            RoadIndex = 1, CrosswalkMask = 1, SharedCorner = true,
+            Start = new float3(-11.51f, 0, 12.25f), End = new float3(11.51f, 0, 12.25f), Length = 23.02f
+        });
+        using var walks = builder.CreateBlobAssetReference<PedestrianGraph>(Allocator.Persistent);
+        em.SetComponentData(em.CreateEntity(typeof(PedestrianNetwork)), new PedestrianNetwork { Graph = walks });
+        var observe = world.CreateSystem<PedestrianRequestSystem>();
+        var first = em.CreateEntity(typeof(PedestrianState), typeof(LocalTransform));
+        em.SetComponentData(first, new PedestrianState { Crossing = true, Distance = 22.91f });
+        observe.Update(world.Unmanaged);
+        var signal = Step();
+        Assert.AreEqual(1, signal.OccupiedArms);
+        Assert.IsTrue(signal.HasGrant(1));
+        var second = em.CreateEntity(typeof(PedestrianState), typeof(LocalTransform));
+        em.SetComponentData(second, new PedestrianState { Crossing = true, Distance = 6f });
+        observe.Update(world.Unmanaged);
+        Assert.IsFalse(Step().HasGrant(1));
     }
 
     [TestCase(1, -7f, true,  false, false)]

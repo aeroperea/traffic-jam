@@ -32,7 +32,9 @@ public static class CityRushCheck
         var visiting = new HashSet<Entity>();
         var completed = new HashSet<Entity>();
         var byRoad = new Dictionary<int, JunctionSignal>();
-        using var clearance = new CrosswalkCheck(em);
+        var audit = em.World.GetExistingSystemManaged<CrossingEntryAudit>();
+        Assert.IsNotNull(audit);
+        using var clearance = new CrosswalkCheck(em, audit);
         var paths = em.GetComponentData<PedestrianNetwork>(owner).Graph;
         int photographed = System.Array.IndexOf(System.Environment.GetCommandLineArgs(), "-trafficCaptureViews") >= 0
             ? 4 : int.MaxValue;
@@ -51,6 +53,7 @@ public static class CityRushCheck
                 using var lights = signals.ToComponentDataArray<JunctionSignal>(Allocator.Temp);
                 byRoad.Clear();
                 foreach (var light in lights) byRoad.Add(light.RoadIndex, light);
+                if (audit.Failure != null) Assert.Fail(audit.Failure);
                 clearance.Sample(cars, byRoad);
                 if (clearance.PeakGroup > photographed)
                 {

@@ -84,6 +84,14 @@ public partial struct PedestrianRequestSystem : ISystem
             bool outward = direction > 0f;
             float across = walker.Distance - segment.Length * 0.5f;
             if (!outward) across = -across;
+            // A shared corner can back up onto the last half metre of
+            // sidewalk. Keep the walker counted, but separate these reports
+            // so one person still in the street vetoes the entire arm.
+            if (segment.SharedCorner && walker.Distance - segment.Length * 0.5f >= 11f)
+            {
+                Snapshot.Add(~segment.RoadIndex, arm);
+                return;
+            }
 
             // Include the turning body's corner swing, capsule and buffer.
             // Someone stopped in the swept path remains a conflict.
@@ -117,6 +125,10 @@ public partial struct PedestrianRequestSystem : ISystem
             foreach (var arms in Snapshot.GetValuesForKey(signal.RoadIndex)) masks |= arms;
             signal.RequestedArms = (byte)(masks & 15);
             signal.OccupiedArms = (byte)((masks >> 4) & 15);
+            int finished = 0;
+            foreach (var arms in Snapshot.GetValuesForKey(~signal.RoadIndex)) finished |= arms;
+            signal.TurnEntryClear = (byte)(finished & ~signal.OccupiedArms);
+            signal.OccupiedArms |= (byte)finished;
             signal.InnerClear = (byte)(signal.OccupiedArms & ~(masks >> 8));
             signal.CurbClear = (byte)(signal.OccupiedArms & ~(masks >> 12));
             signal.CurbGap = (byte)(signal.OccupiedArms & ~(masks >> 16));

@@ -161,7 +161,7 @@ public class RoadNetworkTests
             while (!row.gameObject.activeInHierarchy && EditorApplication.timeSinceStartup < limit) yield return null;
             Assert.IsTrue(row.gameObject.activeInHierarchy);
             Assert.AreEqual(160, traffic.value);
-            Assert.AreEqual(192, traffic.maxValue);
+            Assert.AreEqual(384, traffic.maxValue);
             Assert.AreEqual(CityPopulation.DefaultWalkIns, walk.value);
 
             using var cars = em.CreateEntityQuery(typeof(Car), typeof(VehicleState), typeof(VehicleTrip));
@@ -189,7 +189,11 @@ public class RoadNetworkTests
             bool captureWorks = Array.IndexOf(Environment.GetCommandLineArgs(), "-trafficCaptureViews") >= 0;
             const int minute = 60 * 8;
             bool cold = Array.IndexOf(Environment.GetCommandLineArgs(), "-trafficHeavyStart") >= 0;
-            foreach (int target in cold ? new[] { 192, 24, 0 } : new[] { 160, 192, 0 })
+            bool overload = Array.IndexOf(Environment.GetCommandLineArgs(), "-trafficOverload") >= 0;
+            int maximum = (int)traffic.maxValue;
+            int[] requests = overload ? new[] { maximum, 0 } :
+                cold ? new[] { 192, 24, 0 } : new[] { 160, 192, 0 };
+            foreach (int target in requests)
             {
                 if (target != 160) Drag(traffic, target / traffic.maxValue);
                 Assert.AreEqual(target, em.GetComponentData<TrafficVolume>(owner).Requested);
@@ -199,7 +203,7 @@ public class RoadNetworkTests
                 int firstExit = exits, firstPark = parking, firstResume = resumed;
                 int lastFlow = exits + parking, frames = 0;
                 uint before = em.GetComponentData<TrafficDemand>(owner).LastId;
-                int duration = (target == 0 ? 10 : target == 160 ? 5 : 6) * minute;
+                int duration = (target == 0 ? (overload ? 20 : 10) : target == 160 ? 5 : 6) * minute;
                 while (frames < duration)
                 {
                     yield return null;
@@ -269,6 +273,18 @@ public class RoadNetworkTests
                                     var block = turn == 1 ? light.LeftHoldFor(from) :
                                         light.HoldFor(from, state.LaneId > graph.Value.OtherLane(state.LaneId));
                                     reason = $"{from} to {to} {light.Aspect(from)} {block} granted {light.HasGrant(trip.Id)}";
+                                    if (block == ThroughHold.Crossing && hold == 160 * 8)
+                                    {
+                                        using var people = walkers.ToComponentDataArray<PedestrianState>(Allocator.Temp);
+                                        foreach (var walker in people)
+                                        {
+                                            if (!walker.Crossing) continue;
+                                            var edge = audit.Paths.Value.Segments[walker.Node];
+                                            if (edge.RoadIndex == next.RoadIndex)
+                                                Debug.Log($"WALK HOLD road {edge.RoadIndex} arm {edge.Arms} node {walker.Node} " +
+                                                    $"at {walker.Distance:F2}/{edge.Length:F2} spread {walker.SpreadCm}");
+                                        }
+                                    }
                                 }
                                 Debug.Log($"CAR WAIT {trip.Id} {hold / 8}s, lane {state.LaneId} at {state.Distance:F1}, " +
                                     $"next {connector}, exit {exit}, sweep {graph.Value.Crossover(exit)}, {reason}");
@@ -297,10 +313,20 @@ public class RoadNetworkTests
                     total += list.Length;
                     foot += walkers.CalculateEntityCount();
                     peak = math.max(peak, list.Length);
-                    if (target == 192 && frames == 16 && !cold)
+                    // The cold overload starts before the first departure
+                    // check. Read the live HUD after the city has filled.
+                    if (!cold && (target == 192 && frames == 16 || target == maximum && frames == minute))
                     {
-                        Assert.AreEqual("192", row.Find("Requested").GetComponent<UnityEngine.UI.Text>().text);
-                        Assert.Greater(int.Parse(row.Find("Waiting").GetComponent<UnityEngine.UI.Text>().text), 0);
+                        Assert.AreEqual(target.ToString(), row.Find("Requested").GetComponent<UnityEngine.UI.Text>().text);
+                        int displayedWaiting = int.Parse(row.Find("Waiting").GetComponent<UnityEngine.UI.Text>().text);
+                        if (overload)
+                        {
+                            int displayedActive = int.Parse(row.Find("Active").GetComponent<UnityEngine.UI.Text>().text);
+                            Assert.Greater(displayedActive, 192);
+                            Assert.LessOrEqual(displayedActive, target);
+                            if (displayedActive < target) Assert.Greater(displayedWaiting, 0);
+                        }
+                        else Assert.Greater(displayedWaiting, 0);
                         CaptureView(camera, "TrafficPopulation");
                     }
                     if (frames % minute == 0)
@@ -324,8 +350,18 @@ public class RoadNetworkTests
                 }
                 else
                 {
-                    Assert.AreEqual(target, peak);
-                    Assert.Greater(total / (float)frames, target - 20);
+                    if (overload)
+                    {
+                        // This deliberately requests more cars than may have
+                        // room to enter. Require real sustained extra traffic.
+                        Assert.Greater(peak, 192);
+                        Assert.Greater(total / (float)frames, 192);
+                    }
+                    else
+                    {
+                        Assert.AreEqual(target, peak);
+                        Assert.Greater(total / (float)frames, target - 20);
+                    }
                     Assert.Greater(resumed, firstResume);
                     Assert.Greater(exits, firstExit);
                     Assert.Greater(parking, firstPark);
@@ -606,7 +642,11 @@ public class RoadNetworkTests
 
         using var cars = em.CreateEntityQuery(ComponentType.ReadOnly<Car>(), ComponentType.ReadOnly<VehicleTrip>());
         using var walkers = em.CreateEntityQuery(ComponentType.ReadOnly<PedestrianState>());
-        using var pedestrians = new CrosswalkCheck(em);
+        var audit = em.World.GetOrCreateSystemManaged<CrossingEntryAudit>();
+        audit.Roads = graph;
+        audit.Paths = em.GetComponentData<PedestrianNetwork>(network).Graph;
+        em.World.GetExistingSystemManaged<TrafficSimulationGroup>().AddSystemToUpdateList(audit);
+        using var pedestrians = new CrosswalkCheck(em, audit);
         using var residents = new ResidentTripCheck(em, network);
         using var guests = em.CreateEntityQuery(typeof(CityVisitor));
         var walked = new HashSet<Entity>();
@@ -645,6 +685,12 @@ public class RoadNetworkTests
         var yieldingRights = new HashSet<int>();
         var queueCauses = new int[16];
         int walkHeads = 0, walkFollowers = 0, rollingAhead = 0, behindTurn = 0;
+        // One approach per trip and connector occurrence. A queue carried
+        // over from red is different from braking to a stop during green.
+        var rolling = new HashSet<(uint, int)>();
+        var newStops = new HashSet<(uint, int)>();
+        var yellowEntries = new HashSet<(uint, int)>();
+        var stopCauses = new int[16];
         int openBeside = 0, delayedMerge = 0;
         var stalledLaps = new List<string>();
         int queued = 0, admitted = 0, sweepBusy = 0, sweepEmpty = 0, exitBusy = 0, junctionBusy = 0, empty = 0;
@@ -695,6 +741,7 @@ public class RoadNetworkTests
                 int moving = 0, visible = 0;
                 Assert.LessOrEqual(vehicles.Length, settings.MaxVehicles);
                 TrafficClearanceCheck.AssertSeparated(em, vehicles);
+                if (audit.Failure != null) Assert.Fail(audit.Failure);
                 pedestrians.Sample(vehicles, byRoad);
                 residents.Sample(vehicles);
                 if (frame % 2 == 0)
@@ -927,9 +974,15 @@ public class RoadNetworkTests
                                         }
                                     }
                                 }
+                                var approachKey = (trip.Id, state.RouteIndex);
+                                if (signal.Aspect(from) == LightState.Yellow &&
+                                    state.Distance + 0.5f * length > lane.Length + 0.001f)
+                                    yellowEntries.Add(approachKey);
                                 if (signal.Allows(from) && ((int)from + 2) % 4 == (int)to)
                                 {
                                     ++greenThrough;
+                                    if (state.Speed > 0.25f && lane.Length - state.Distance > length * 0.5f)
+                                        rolling.Add(approachKey);
                                     if (state.Speed <= 0.25f)
                                     {
                                         ++stoppedOnGreen;
@@ -986,6 +1039,9 @@ public class RoadNetworkTests
                                                         $"change {change.Active}, phase {signal.Phase}, connector {route[state.RouteIndex + 1].LaneId}");
                                                 }
                                                 ++atLine[(int)reason];
+                                                if (rolling.Contains(approachKey) && reason != ThroughHold.Crossing &&
+                                                    !(reason == ThroughHold.PreviousTurn && yieldingRights.Contains(state.LaneId)) &&
+                                                    newStops.Add(approachKey)) ++stopCauses[(int)reason];
                                             }
                                         }
                                         if (heads[state.LaneId] > state.Distance) ++queued;
@@ -1001,6 +1057,7 @@ public class RoadNetworkTests
                                         else ++empty;
                                     }
                                 }
+                                else rolling.Remove(approachKey);
                                 if (state.Distance + 0.5f * length > lane.Length + 0.001f)
                                 {
                                     Assert.IsTrue(signal.Allows(from) || signal.RightOnRedTripId == trip.Id ||
@@ -1094,6 +1151,11 @@ public class RoadNetworkTests
         for (int i = 0; i < holds.Length; ++i)
             if (holds[i] > 0) causes.Add($"{(ThroughHold)i} {holds[i]}/{atLine[i]}");
         Debug.Log("CITY HOLDS (head / at line) " + string.Join(", ", causes));
+        causes.Clear();
+        for (int i = 0; i < stopCauses.Length; ++i)
+            if (stopCauses[i] > 0) causes.Add($"{(ThroughHold)i} {stopCauses[i]}");
+        Debug.Log($"CITY BRAKING {newStops.Count} moving straight approaches stopped at the line during green, " +
+            $"{yellowEntries.Count} yellow entries sampled. {string.Join(", ", causes)}");
         causes.Clear();
         for (int i = 0; i < queueCauses.Length; ++i)
             if (queueCauses[i] > 0) causes.Add($"{(ThroughHold)i} {queueCauses[i]}");

@@ -26,10 +26,10 @@ public struct JunctionSignal : IComponentData
     public uint RightOnRedTripId;
     // Two common slots stay directly addressable. The city can admit a
     // short queue on either through lane without allocating buffers per car.
-    public const int MaxGrants = 7;
+    public const int MaxGrants = 9; // Two primary grants plus seven inline IDs.
     FixedList32Bytes<uint> additional;
     public float StartOffsetSeconds, Remaining;
-    byte yielding, cleared;
+    ushort yielding, cleared;
     public SignalPhase Phase;
     public const byte NorthSouthArms = (1 << (int)RoadDirection.North) | (1 << (int)RoadDirection.South);
     public const byte EastWestArms = (1 << (int)RoadDirection.East) | (1 << (int)RoadDirection.West);
@@ -37,7 +37,7 @@ public struct JunctionSignal : IComponentData
     public byte RequestedArms, OccupiedArms, VehicleArms;
     // Subsets of OccupiedArms. Only the pedestrian snapshot can clear a
     // particular lane. Missing data protects the entire crossing.
-    public byte InnerClear, CurbClear, CurbGap, InnerEntryClear, CurbEntryClear, CurbLongGap;
+    public byte InnerClear, CurbClear, CurbGap, InnerEntryClear, CurbEntryClear, CurbLongGap, TurnEntryClear;
     uint throughHolds;
     ushort leftHolds;
 
@@ -90,7 +90,7 @@ public struct JunctionSignal : IComponentData
     public bool IsWaitingTurn(uint id) => Matches(id, yielding);
     public bool EntryCleared(uint id) => Matches(id, cleared);
 
-    bool Matches(uint id, byte mask)
+    bool Matches(uint id, ushort mask)
     {
         if (mask == 0 || id == 0) return false;
         for (int i = 0; i < GrantCount; ++i)
@@ -115,8 +115,8 @@ public struct JunctionSignal : IComponentData
 
     internal void Grant(uint trip, byte arms, bool waiting, bool pastEntry = false)
     {
-        if (waiting) yielding |= (byte)(1 << GrantCount);
-        if (pastEntry) cleared |= (byte)(1 << GrantCount);
+        if (waiting) yielding |= (ushort)(1 << GrantCount);
+        if (pastEntry) cleared |= (ushort)(1 << GrantCount);
         if (OccupantTripId == 0) OccupantTripId = trip;
         else if (SecondTripId == 0) SecondTripId = trip;
         else additional.Add(trip);
