@@ -342,7 +342,7 @@ public class RoadNetworkTests
 
     // Batch mode has no Game view backbuffer. Include the overlay in a camera render
     // for optional evidence, then restore normal uGUI presentation before the next tick.
-    static void CaptureView(Camera camera, string name)
+    public static void CaptureView(Camera camera, string name)
     {
         if (Array.IndexOf(Environment.GetCommandLineArgs(), "-trafficCaptureViews") < 0) return;
         var canvas = GameObject.Find("TrafficHUD").GetComponent<Canvas>();
@@ -792,6 +792,7 @@ public class RoadNetworkTests
         Debug.Log($"CITY MAP after minute one, {inView / (float)samples:F1} in view and {movingInView / (float)samples:F1} moving on average.");
         Assert.Greater(inView, samples * 8);
         Assert.Greater(movingInView, samples * 2);
+        Debug.Log($"CITY CROWD peak {pedestrians.PeakGroup} on one directed crossing, {pedestrians.SideBySide} paired observations.");
         pedestrians.AssertCoverage();
         residents.AssertCoverage();
         Assert.GreaterOrEqual(starts.Count, 10);

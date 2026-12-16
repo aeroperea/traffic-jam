@@ -215,12 +215,22 @@ public partial struct CityVisitorSystem : ISystem
                     Commands.SetComponent(key, entity, default(WalkRequest));
                     leg.Status = JourneyStatus.Arrived;
                 }
+                else if (NeedTicks == 0) return;
             }
             person.Step(ref Domain.Value, ref leg, Delta, NeedTicks);
             if (leg.Status == JourneyStatus.Requested)
             {
-                Commands.SetComponent(key, entity, new WalkEndpoints { Start = Places[leg.From].Door, End = Places[leg.To].Door });
-                Commands.SetComponent(key, entity, new WalkRequest { Status = WalkStatus.Pending });
+                // After a prerequisite activity the origin is a known door.
+                // Reuse the same baked walk and reservation as a resident.
+                var request = new WalkRequest { Status = WalkStatus.Pending };
+                if ((Places[leg.From].WalkMask & (1 << leg.To)) != 0)
+                {
+                    request.RouteKey = PlaceAccess.WalkKey(leg.From, leg.To);
+                    Commands.RemoveComponent<WalkEndpoints>(key, entity);
+                }
+                else
+                    Commands.AddComponent(key, entity, new WalkEndpoints { Start = Places[leg.From].Door, End = Places[leg.To].Door });
+                Commands.SetComponent(key, entity, request);
                 leg.Status = JourneyStatus.Walking;
             }
         }

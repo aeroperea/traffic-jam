@@ -47,7 +47,9 @@ public class ResidentSystemTests
         if (compiled)
         {
             using var source = builder.CreateBlobAssetReference<PersonDomain>(Allocator.Temp);
-            builder.Construct(ref domain.NextActivity, GoapPlanner.Compile(ref source.Value));
+            var retries = new byte[source.Value.Places.Length * 6];
+            builder.Construct(ref domain.NextActivity, GoapPlanner.Compile(ref source.Value, retries));
+            builder.Construct(ref domain.RetryActivity, retries);
         }
         return builder.CreateBlobAssetReference<PersonDomain>(Allocator.Persistent);
     }
@@ -81,6 +83,25 @@ public class ResidentSystemTests
         person.Step(ref domain.Value, ref trip, 1, 0);
         Assert.AreEqual(0, person.Hunger);
         Assert.AreEqual(PersonFact.None, person.Facts);
+    }
+
+    [Test]
+    public void BakedRetriesAgreeWithSearchForEveryOriginNeedAndFailure()
+    {
+        using var raw = Alternatives(false);
+        using var baked = Alternatives(true);
+        Assert.AreEqual(baked.Value.NextActivity.Length, baked.Value.RetryActivity.Length);
+        for (byte origin = 0; origin < raw.Value.Places.Length; ++origin)
+        for (int paid = 0; paid < 2; ++paid)
+        for (int need = 0; need < 3; ++need)
+        for (int failed = -1; failed < raw.Value.Places.Length; ++failed)
+        {
+            var goal = (PersonFact)((int)PersonFact.Fed << need);
+            bool expected = GoapPlanner.Choose(ref raw.Value, origin, (PersonFact)paid, goal, out var a, failed);
+            bool actual = GoapPlanner.Choose(ref baked.Value, origin, (PersonFact)paid, goal, out var b, failed);
+            Assert.AreEqual(expected, actual);
+            Assert.AreEqual(a, b);
+        }
     }
 
     [Test]

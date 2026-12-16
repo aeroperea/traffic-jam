@@ -55,6 +55,12 @@ public sealed class CrosswalkCheck : IDisposable
     readonly HashSet<(uint Trip, int RouteIndex)> stagedLeft = new(), stagedRight = new(), released = new();
     int maxGrants, maxInside, platoonSamples, concurrentTurns, clearedEntries, walkingBehind;
     int samples, waitingSamples, crossings, movingTogether;
+    readonly int[] crossingCounts;
+    readonly float[] lastAcross;
+    public int PeakGroup { get; private set; }
+    public int SideBySide { get; private set; }
+    public int Completed => crossings;
+    public int GroupNode { get; private set; }
     long clearanceChecks, parkedCarChecks, parkedWalkerChecks;
 
     public CrosswalkCheck(EntityManager em)
@@ -67,6 +73,8 @@ public sealed class CrosswalkCheck : IDisposable
         Assert.That(settings.ClearanceSeconds, Is.InRange(0.9f, 1.1f), "Expected about one second of all-red.");
         paths = pedestrianNetwork.GetSingleton<PedestrianNetwork>().Graph;
         Assert.IsTrue(roads.IsCreated && paths.IsCreated, "The city needs both road and pedestrian graphs.");
+        crossingCounts = new int[paths.Value.Segments.Length];
+        lastAcross = new float[crossingCounts.Length * 2];
         int count = roads.Value.Roads.Length;
         history = new SignalHistory[count];
         previouslyOpen = new byte[count];
@@ -181,6 +189,8 @@ public sealed class CrosswalkCheck : IDisposable
     public void Sample(NativeArray<Entity> cars, Dictionary<int, JunctionSignal> byRoad)
     {
         ++samples;
+        Array.Clear(crossingCounts, 0, crossingCounts.Length);
+        Array.Clear(lastAcross, 0, lastAcross.Length);
         double now = em.World.Time.ElapsedTime;
         grants.Clear();
         foreach (var signal in byRoad.Values)
@@ -299,7 +309,10 @@ public sealed class CrosswalkCheck : IDisposable
         var segment = segments[state.Node];
         if (!(segment.Length > 0f && state.Distance >= 0f && state.Distance <= segment.Length + Tolerance) ||
             !math.all(math.isfinite(position)) ||
-            math.distance(position, math.lerp(segment.Start, segment.End, state.Distance / segment.Length)) > Tolerance)
+            state.SpreadCm > WalkSegment.WidthCm ||
+            math.distance(position, segment.Point(state.Distance, state.SpreadCm)) > Tolerance ||
+            math.distance(position, math.lerp(segment.Start, segment.End, state.Distance / segment.Length)) >
+                WalkSegment.WidthCm * 0.01f + Tolerance)
             Assert.Fail($"Pedestrian {walker} is off segment {state.Node} at {position}.");
 
         bool seen = previous.TryGetValue(walker, out var last);
@@ -322,6 +335,19 @@ public sealed class CrosswalkCheck : IDisposable
         byte arm = segment.CrosswalkMask;
         if (state.Crossing)
         {
+            if (!seen || changed || state.Distance > last.State.Distance)
+            {
+                int count = ++crossingCounts[state.Node];
+                if (count > PeakGroup)
+                {
+                    PeakGroup = count;
+                    GroupNode = state.Node;
+                }
+                int sideIndex = state.Node * 2 + (state.SpreadCm == 0 ? 0 : 1);
+                float nearby = lastAcross[sideIndex ^ 1];
+                if (nearby > 0 && math.abs(nearby - state.Distance) < 0.7f) ++SideBySide;
+                lastAcross[sideIndex] = state.Distance;
+            }
             // Occupancy is sampled before walking. A walker entering on this tick
             // is protected by the open arm until the next occupancy snapshot.
             if (!byRoad.TryGetValue(road, out var signal) || ((signal.OpenArms | signal.OccupiedArms) & arm) == 0)

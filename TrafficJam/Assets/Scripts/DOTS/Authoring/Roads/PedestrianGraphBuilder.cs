@@ -18,6 +18,7 @@ public static class PedestrianGraphBuilder
         // tracks outward with the curb without widening the gap between them.
         float inner = roads.FiveLane ? 12.25f : 8.02f;
         float outer = roads.FiveLane ? 13.71f : 9.48f;
+        bool wide = roads.FiveLane;
         for (int i = 0; i < roads.Roads.Length; ++i)
         {
             var tile = roads.Roads[i];
@@ -76,6 +77,7 @@ public static class PedestrianGraphBuilder
                 };
                 float3 right = math.cross(math.up(), forward);
                 float3 Point(float across, float along) => center + across * right + along * forward;
+                sbyte Side(float3 normal) => !wide ? (sbyte)0 : (sbyte)(normal.x + normal.z * 2);
 
                 void Circuit(int other, params float3[] corners)
                 {
@@ -84,8 +86,16 @@ public static class PedestrianGraphBuilder
                     for (int k = 0; k < corners.Length; ++k)
                     {
                         int next = (k + 1) % corners.Length;
+                        // Expand away from the road. The inner file stays on
+                        // the original path, including its vehicle clearances.
+                        sbyte lateral = k == 0 ? Side(forward) :
+                            k == half ? Side(other == i ? forward : -forward) :
+                            k % 2 == 0 ? (sbyte)0 :
+                            Side(math.dot(corners[k] - center, right) > 0f ? right : -right);
                         paths.Add(new WalkSegment
                         {
+                            SideIn = lateral, SideOut = lateral,
+                            SharedCorner = wide && (k == 0 || k == half),
                             Start = corners[k], End = corners[next], Length = math.distance(corners[k], corners[next]),
                             Next = first + next, RoadIndex = k == 0 ? i : k == half ? other : -1,
                             CrosswalkMask = (byte)(k == 0 ? bit : k != half ? 0 :
@@ -113,7 +123,7 @@ public static class PedestrianGraphBuilder
                 }
             }
         }
-        ConnectSidewalks(paths);
+        ConnectSidewalks(paths, inner);
         using var builder = new BlobBuilder(Allocator.Temp);
         ref var graph = ref builder.ConstructRoot<PedestrianGraph>();
         if (paths.Count > 0) builder.Construct(ref graph.Segments, paths.ToArray());
@@ -122,7 +132,7 @@ public static class PedestrianGraphBuilder
 
     // Bevel the turns so a pedestrian at the curb cannot block someone leaving
     // the perpendicular crossing head-on. The two tracks stay 1.46 metres apart.
-    static void ConnectSidewalks(List<WalkSegment> paths)
+    static void ConnectSidewalks(List<WalkSegment> paths, float inner)
     {
         const float bevel = 0.62f;
         var original = paths.ToArray();
@@ -140,8 +150,14 @@ public static class PedestrianGraphBuilder
 
             var incoming = paths[i];
             var outgoing = paths[edge.Next];
-            incoming.End -= bevel * math.normalize(edge.End - edge.Start);
-            outgoing.Start += bevel * math.normalize(next.End - next.Start);
+            // End both directions at the same curb. An outer track that
+            // ends farther back puts its waiting pedestrian directly on
+            // the diagonal link used to leave the perpendicular crossing.
+            // Leave a capsule's width between a waiting walker and
+            // the centreline of the sidewalk behind them.
+            float Trim(WalkSegment path) => path.SharedCorner ? 0.74f + path.Length * 0.5f - inner : bevel;
+            incoming.End -= Trim(edge) * math.normalize(edge.End - edge.Start);
+            outgoing.Start += Trim(next) * math.normalize(next.End - next.Start);
             incoming.Length = math.distance(incoming.Start, incoming.End);
             outgoing.Length = math.distance(outgoing.Start, outgoing.End);
             paths[i] = incoming;
@@ -199,10 +215,10 @@ public static class PedestrianGraphBuilder
                     // Steer the long diagonal around the perpendicular waiting position.
                     var along = math.dot(b - a, direction) * direction;
                     var bend = a + 0.5f * along + (from.RoadIndex >= 0 ? 0.2f : 0.8f) * (b - a - along);
-                    AddLink(a, bend, paths.Count + 1);
+                    AddLink(a, bend, paths.Count + 1, incoming.SideOut, incoming.SideOut);
                     a = bend;
                 }
-                AddLink(a, b, to);
+                AddLink(a, b, to, incoming.SideOut, exit.SideIn);
                 break;
             }
         }
@@ -213,15 +229,15 @@ public static class PedestrianGraphBuilder
             if (alternate) incoming.Alternate = paths.Count;
             else incoming.Next = paths.Count;
             paths[from] = incoming;
-            AddLink(incoming.End, paths[to].Start, to);
+            AddLink(incoming.End, paths[to].Start, to, incoming.SideOut, paths[to].SideIn);
         }
 
-        void AddLink(float3 start, float3 end, int next)
+        void AddLink(float3 start, float3 end, int next, sbyte sideIn, sbyte sideOut)
         {
             paths.Add(new WalkSegment
             {
                 Start = start, End = end, Length = math.distance(start, end),
-                RoadIndex = -1, Next = next
+                RoadIndex = -1, Next = next, SideIn = sideIn, SideOut = sideOut
             });
         }
     }

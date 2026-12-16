@@ -33,6 +33,9 @@ public static class CityRushCheck
         var completed = new HashSet<Entity>();
         var byRoad = new Dictionary<int, JunctionSignal>();
         using var clearance = new CrosswalkCheck(em);
+        var paths = em.GetComponentData<PedestrianNetwork>(owner).Graph;
+        int photographed = System.Array.IndexOf(System.Environment.GetCommandLineArgs(), "-trafficCaptureViews") >= 0
+            ? 4 : int.MaxValue;
         uint before = em.GetComponentData<TrafficDemand>(owner).LastId;
         try
         {
@@ -49,6 +52,26 @@ public static class CityRushCheck
                 byRoad.Clear();
                 foreach (var light in lights) byRoad.Add(light.RoadIndex, light);
                 clearance.Sample(cars, byRoad);
+                if (clearance.PeakGroup > photographed)
+                {
+                    photographed = clearance.PeakGroup;
+                    var segment = paths.Value.Segments[clearance.GroupNode];
+                    var camera = Camera.main;
+                    var saved = camera.transform.position;
+                    float scale = camera.orthographicSize;
+                    try
+                    {
+                        camera.orthographicSize = 21f;
+                        camera.transform.position = (Vector3)math.lerp(segment.Start, segment.End, 0.5f)
+                            - camera.transform.forward * 65f;
+                        RoadNetworkTests.CaptureView(camera, "TrafficCrowd");
+                    }
+                    finally
+                    {
+                        camera.orthographicSize = scale;
+                        camera.transform.position = saved;
+                    }
+                }
                 if ((frame & 7) != 0) continue;
                 using var bookings = riders.ToComponentDataArray<VehicleRequester>(Allocator.Temp);
                 int passengers = 0;
@@ -80,6 +103,10 @@ public static class CityRushCheck
             }
         }
         finally { Time.captureDeltaTime = previous; }
+        Debug.Log($"RUSH CROWD {clearance.Completed} completed crossings, peak {clearance.PeakGroup} in one direction, " +
+            $"{clearance.SideBySide} paired observations.");
+        Assert.GreaterOrEqual(clearance.PeakGroup, 6);
+        Assert.Greater(clearance.SideBySide, 0);
         uint departures = em.GetComponentData<TrafficDemand>(owner).LastId - before;
         Debug.Log($"RUSH 90s, {population} residents, {started.Count} requesting travel, " +
             $"{activityCount} newcomers completed visits away from their origin, {departures} vehicle departures, " +

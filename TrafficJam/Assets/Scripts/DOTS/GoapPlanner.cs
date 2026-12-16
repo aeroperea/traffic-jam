@@ -22,6 +22,9 @@ public struct PersonDomain
     public BlobArray<float> TravelSeconds;
     // Optional compiled policy for this immutable domain. One byte per (place, wage, need).
     public BlobArray<byte> NextActivity;
+    // Optional parallel table for a failed first leg. A missing alternative
+    // retries the primary plan on the next need tick, as in the live search.
+    public BlobArray<byte> RetryActivity;
 }
 
 public static class GoapPlanner
@@ -39,15 +42,14 @@ public static class GoapPlanner
     public static bool Choose(ref PersonDomain domain, byte origin, PersonFact facts, PersonFact goal,
         out byte destination, int failedFirst = -1)
     {
-        // A failure belongs to one resident. Try one alternative without changing
-        // the shared policy, falling back to the usual plan if none can finish.
-        if ((uint)failedFirst < (uint)domain.Places.Length &&
-            Search(ref domain, origin, facts, goal, failedFirst, out destination, out _)) return true;
-
         // Standalone domains can use the Burst search directly. For a static city, every
         // resident with the same goal, funds and location shares the same optimal suffix.
         if (domain.NextActivity.Length == 0)
+        {
+            if ((uint)failedFirst < (uint)domain.Places.Length &&
+                Search(ref domain, origin, facts, goal, failedFirst, out destination, out _)) return true;
             return TryNext(ref domain, origin, facts, goal, out destination, out _);
+        }
         destination = byte.MaxValue;
         int need = goal == PersonFact.Fed ? 0 : goal == PersonFact.Rested ? 1 :
             goal == PersonFact.Entertained ? 2 : -1;
@@ -55,20 +57,37 @@ public static class GoapPlanner
         int index = (2 * origin + (int)facts) * 3 + need;
         if (index >= domain.NextActivity.Length) return false;
         destination = domain.NextActivity[index];
+        if ((uint)failedFirst < (uint)domain.Places.Length)
+        {
+            if (failedFirst == destination && index < domain.RetryActivity.Length)
+                destination = domain.RetryActivity[index];
+            else if (Search(ref domain, origin, facts, goal, failedFirst, out var retry, out _))
+                destination = retry;
+        }
         return destination < domain.Places.Length;
     }
 
     // Build once during authoring. Keep the search and lookup order together.
     public static byte[] Compile(ref PersonDomain domain)
+        => Compile(ref domain, null);
+
+    public static byte[] Compile(ref PersonDomain domain, byte[] retries)
     {
         if (domain.Places.Length > MaxPlaces) throw new ArgumentOutOfRangeException(nameof(domain));
         var next = new byte[domain.Places.Length * 6];
+        if (retries != null && retries.Length != next.Length) throw new ArgumentException(nameof(retries));
         int index = 0;
         for (byte place = 0; place < domain.Places.Length; ++place)
             for (int paid = 0; paid <= 1; ++paid)
                 for (int need = 0; need < 3; ++need)
-                    TryNext(ref domain, place, (PersonFact)paid, (PersonFact)((int)PersonFact.Fed << need),
-                        out next[index++], out _);
+                {
+                    var goal = (PersonFact)((int)PersonFact.Fed << need);
+                    bool found = TryNext(ref domain, place, (PersonFact)paid, goal, out next[index], out _);
+                    if (retries != null)
+                        retries[index] = found && Search(ref domain, place, (PersonFact)paid, goal, next[index],
+                            out byte retry, out _) ? retry : next[index];
+                    ++index;
+                }
         return next;
     }
 

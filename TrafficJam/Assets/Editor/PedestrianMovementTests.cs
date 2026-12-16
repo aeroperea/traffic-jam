@@ -197,6 +197,79 @@ public class PedestrianMovementTests
     }
 
     [Test]
+    public void CrowdFormsTwoFilesAndCrossesTogetherOnWalk()
+    {
+        Assert.AreEqual(20, Unity.Collections.LowLevel.Unsafe.UnsafeUtility.SizeOf<PedestrianState>());
+        Assert.AreEqual(48, Unity.Collections.LowLevel.Unsafe.UnsafeUtility.SizeOf<WalkSegment>());
+        var entry = Segment(-35, 0, 0, 0, 1, -1);
+        var cross = Segment(0, 0, 24, 0, 2, 23);
+        var exit = Segment(24, 0, 60, 0, 2, -1);
+        entry.SideIn = entry.SideOut = cross.SideIn = cross.SideOut = exit.SideIn = exit.SideOut = 2;
+        cross.CrosswalkMask = 1;
+        using var builder = new BlobBuilder(Allocator.Temp);
+        ref var loop = ref builder.ConstructRoot<PedestrianGraph>();
+        builder.Construct(ref loop.Segments, entry, cross, exit);
+        using var wide = builder.CreateBlobAssetReference<PedestrianGraph>(Allocator.Persistent);
+        using var networks = em.CreateEntityQuery(typeof(PedestrianNetwork));
+        em.SetComponentData(networks.GetSingletonEntity(), new PedestrianNetwork { Graph = wide });
+        var crowd = new Entity[16];
+        for (int i = 0; i < crowd.Length; ++i) crowd[i] = Walker(0, 23f - i * 1.05f);
+        int peak = 0, front = 0;
+        var positions = new float2[crowd.Length];
+        for (int tick = 0; tick < 360; ++tick)
+        {
+            if (tick == 300) Signal(23, 6f);
+            Move(0.05f);
+            int crossing = 0;
+            for (int i = 0; i < crowd.Length; ++i)
+            {
+                var state = em.GetComponentData<PedestrianState>(crowd[i]);
+                var pos = em.GetComponentData<LocalTransform>(crowd[i]).Position.xz;
+                if (tick == 299 && state.Node == 1) ++front;
+                if (state.Crossing) ++crossing;
+                for (int j = 0; j < i; ++j)
+                    if (math.distancesq(positions[j], pos) < 0.7f * 0.7f) Assert.Fail($"Overlap on tick {tick}");
+                positions[i] = pos;
+            }
+            if (tick < 300) Assert.Zero(crossing);
+            peak = math.max(peak, crossing);
+        }
+        UnityEngine.Debug.Log($"CROWD FIXTURE {front} at the curb, {peak} entered in three seconds.");
+        Assert.AreEqual(2, front);
+        Assert.GreaterOrEqual(peak, 6);
+    }
+
+    [Test]
+    public void StaggeredPairLeavesTheCrossingWithoutPinchingAtTheExit()
+    {
+        var cross = Segment(0, 0, 24, 0, 1, 23);
+        var exit = Segment(24, 0, 60, 0, 1, -1);
+        cross.SideIn = cross.SideOut = exit.SideIn = exit.SideOut = 2;
+        cross.SharedCorner = true;
+        using var builder = new BlobBuilder(Allocator.Temp);
+        ref var loop = ref builder.ConstructRoot<PedestrianGraph>();
+        builder.Construct(ref loop.Segments, cross, exit);
+        using var wide = builder.CreateBlobAssetReference<PedestrianGraph>(Allocator.Persistent);
+        using var networks = em.CreateEntityQuery(typeof(PedestrianNetwork));
+        em.SetComponentData(networks.GetSingletonEntity(), new PedestrianNetwork { Graph = wide });
+
+        var inside = Walker(0, 18.95f, true);
+        var outside = Walker(0, 19.20f, true);
+        var outer = em.GetComponentData<PedestrianState>(outside);
+        outer.SpreadCm = WalkSegment.WidthCm;
+        em.SetComponentData(outside, outer);
+        for (int tick = 0; tick < 80; ++tick)
+        {
+            Move(0.05f);
+            float3 a = em.GetComponentData<LocalTransform>(inside).Position;
+            float3 b = em.GetComponentData<LocalTransform>(outside).Position;
+            Assert.GreaterOrEqual(math.distance(a, b), 0.7f);
+        }
+        Assert.AreEqual(1, em.GetComponentData<PedestrianState>(inside).Node);
+        Assert.AreEqual(1, em.GetComponentData<PedestrianState>(outside).Node);
+    }
+
+    [Test]
     public void StopsAtCurbUntilItsOwnSignalOpens()
     {
         var walker = Walker(0, 3f);

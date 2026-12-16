@@ -23,6 +23,27 @@ public struct WalkSegment
     public int Straight; // Optional same-heading link across the local arm.
     // Bit N marks a crossing across the north arm (pedestrians walk east-west).
     public byte CrosswalkMask;
+    // Unit outward normals at the two ends, stored in existing padding.
+    // Zero keeps narrow and hand-built paths on their original centreline.
+    public sbyte SideIn, SideOut;
+    public bool SharedCorner;
+    public const byte WidthCm = 73;
+
+    static float2 Normal(sbyte side) => math.abs((int)side) == 1
+        ? new float2(side, 0f) : new float2(0f, side * 0.5f);
+
+    public float3 Point(float distance, byte spread)
+    {
+        float t = math.saturate(distance / Length);
+        var point = math.lerp(Start, End, t);
+        if (spread != 0)
+        {
+            float2 normal = Normal(SideIn);
+            if (SideOut != SideIn) normal = math.lerp(normal, Normal(SideOut), t);
+            point.xz += normal * (spread * 0.01f);
+        }
+        return point;
+    }
     // For hand-built segments with no side metadata, protect both parallel tracks.
     public byte Arms => CrosswalkMask != 0 ? CrosswalkMask :
         math.abs(End.x - Start.x) > math.abs(End.z - Start.z) ? JunctionSignal.NorthSouthArms : JunctionSignal.EastWestArms;
@@ -35,6 +56,7 @@ public struct PedestrianState : IComponentData
     public bool Crossing;
     public bool Arrived;
     internal bool Oriented; // Heading is constant within a straight segment.
+    public byte SpreadCm;
     public int RouteIndex;
 }
 

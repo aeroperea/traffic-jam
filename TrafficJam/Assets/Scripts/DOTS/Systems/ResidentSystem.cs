@@ -157,6 +157,8 @@ public partial struct ResidentSystem : ISystem
 
         void Execute(ref ResidentState person, ref ResidentJourney journey)
         {
+            if (NeedTicks == 0 && journey.Status != JourneyStatus.Arrived && journey.Status != JourneyStatus.Failed &&
+                (journey.Status != JourneyStatus.Idle || person.ActivityLeft <= 0f)) return;
             person.Step(ref Domain.Value, ref journey, Delta, NeedTicks);
         }
     }

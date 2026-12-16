@@ -91,9 +91,10 @@ public partial struct PedestrianRequestSystem : ISystem
             if (outward ? across < 11f : across > 4f)
             {
                 flags |= arm << 12;
-                if (!outward || !(walker.Speed > 0f) || across + walker.Speed * 3.5f >= 4f)
+                float speed = segment.SharedCorner ? walker.Speed * PedestrianMovementSystem.PassingPace : walker.Speed;
+                if (!outward || !(speed > 0f) || across + speed * 3.5f >= 4f)
                     flags |= arm << 16;
-                if (!outward || !(walker.Speed > 0f) || across + walker.Speed * 4.5f >= 4f)
+                if (!outward || !(speed > 0f) || across + speed * 4.5f >= 4f)
                     flags |= arm << 28;
             }
             // The incoming lanes are at -3.25 and -6.5 m. Clear a lane
@@ -139,6 +140,12 @@ public partial struct PedestrianMovementSystem : ISystem
     // Keep a queue off the perpendicular walking track. The furthest bevel
     // and track intersection are within 3.5 m of the curb, plus 1.2 m lookahead.
     const float QueueLine = 4.8f;
+    const float FanDistance = 24f;
+    // Look through the corner only once we are within range of the
+    // queue and its short connector. Mid-block spreading uses no routing.
+    const float CurbLookahead = 9f;
+    internal const float PassingPace = 1.12f;
+    const float Apron = 3.6f;
 
     struct WalkWindow
     {
@@ -153,12 +160,10 @@ public partial struct PedestrianMovementSystem : ISystem
         public float2 Start, End, Ahead;
         public int Curb;
         public float ToCurb;
+        public byte StartSpread;
     }
 
     static int2 Cell(float2 position) => (int2)math.floor(position / 5f);
-
-    static float3 Position(in WalkSegment segment, float distance) =>
-        math.lerp(segment.Start, segment.End, math.saturate(distance / segment.Length));
 
     [BurstCompile]
     public void OnCreate(ref SystemState state)
@@ -201,7 +206,8 @@ public partial struct PedestrianMovementSystem : ISystem
         var measured = small ? preview.Schedule(walkers, lights) : preview.ScheduleParallel(walkers, lights);
         var move = new MoveJob
         {
-            Graph = graph, Grid = grid, Offsets = offsets, Steps = steps
+            Graph = graph, Grid = grid, Offsets = offsets, Steps = steps, Open = open,
+            CloseAt = settings.WalkSeconds > 0f ? math.max(0f, settings.GreenSeconds - settings.WalkSeconds) : 0f
         };
         state.Dependency = small ? move.Schedule(walkers, measured) : move.ScheduleParallel(walkers, measured);
     }
@@ -299,19 +305,47 @@ public partial struct PedestrianMovementSystem : ISystem
             float remaining = current.Speed * Delta;
             if (!math.isfinite(remaining) || remaining < 0f) remaining = 0f;
             ref var edge = ref segments[current.Node];
-            var step = new Proposal { Owner = entity.Index, Next = current };
-            step.Start = Position(edge, current.Distance).xz;
-            if (!current.Crossing && (edge.RoadIndex >= 0 || edge.Length - current.Distance <= QueueLine))
+            var step = new Proposal { Owner = entity.Index, Next = current, StartSpread = current.SpreadCm };
+            step.Start = edge.Point(current.Distance, current.SpreadCm).xz;
+            if (!current.Crossing && (edge.RoadIndex >= 0 || edge.Length - current.Distance <= CurbLookahead))
                 FindCurb(ref step, routed, path);
-            // Most ambient walkers remain on one straight segment for both
-            // the fixed step and the avoidance horizon. No seam traversal needed.
-            if (!routed && current.Crossing == (edge.RoadIndex >= 0) && current.Distance >= 0f &&
-                edge.Length - current.Distance > math.max(remaining, 1.2f))
+            // Fan out while approaching a wide corner. Keep the same file
+            // across the road, then merge before the narrow exit bend.
+            if (edge.SideIn != 0 && edge.RoadIndex < 0 && edge.Length > 10f)
+            {
+                float left = edge.Length - current.Distance;
+                bool direct = step.Curb != 0 && !segments[step.Curb - 1].SharedCorner;
+                bool clearOfBend = step.Curb != 0 ? step.ToCurb > QueueLine + 1.6f : left > 5f;
+                bool outside = left < FanDistance && (direct || clearOfBend) &&
+                    math.hash(new int2(entity.Index, current.Node)) >= 0x80000000u;
+                int change = (int)math.round(remaining * 64f);
+                step.Next.SpreadCm = (byte)math.clamp(current.SpreadCm + (outside ? change : -change),
+                    0, WalkSegment.WidthCm);
+            }
+            else if (edge.SharedCorner && current.Crossing && current.Distance >= 1.2f && current.Distance < 3f &&
+                math.hash(new int2(entity.Index, current.Node)) >= 0x80000000u)
+            {
+                // The sidewalk links at an intersection cross one another.
+                // Step aside beyond the curb, clear of those common links.
+                step.Next.SpreadCm = (byte)math.min(WalkSegment.WidthCm, current.SpreadCm + (int)math.round(remaining * 55f));
+            }
+            else if (current.Crossing && current.SpreadCm > 0 && edge.Length - current.Distance < 5f)
+            {
+                step.Next.SpreadCm = (byte)math.max(0, current.SpreadCm - (int)math.round(remaining * 25f));
+            }
+            else if (current.Crossing && edge.SharedCorner && current.SpreadCm == WalkSegment.WidthCm)
+                remaining *= PassingPace;
+            // Most steps never reach a seam. Honour partial last segments
+            // and invalid route keys on both custom and shared paths.
+            if (current.Crossing == (edge.RoadIndex >= 0) && current.Distance >= 0f &&
+                edge.Length - current.Distance > math.max(remaining, 1.2f) &&
+                (!routed || ((uint)current.RouteIndex < (uint)path.Length &&
+                    path[current.RouteIndex].Segment == current.Node && path[current.RouteIndex].EndDistance == edge.Length)))
             {
                 step.Next.Distance += remaining;
-                step.End = Position(edge, step.Next.Distance).xz;
+                step.End = edge.Point(step.Next.Distance, step.Next.SpreadCm).xz;
                 step.Ahead = remaining < 1.2f && !step.Start.Equals(step.End)
-                    ? Position(edge, current.Distance + 1.2f).xz : step.End;
+                    ? edge.Point(current.Distance + 1.2f, step.Next.SpreadCm).xz : step.End;
             }
             else
             {
@@ -321,6 +355,7 @@ public partial struct PedestrianMovementSystem : ISystem
                 if (remaining < 1.2f && !step.Next.Arrived && !step.Start.Equals(step.End))
                 {
                     var preview = current;
+                    preview.SpreadCm = step.Next.SpreadCm;
                     step.Ahead = Advance(ref preview, 1.2f, routed, path);
                 }
             }
@@ -344,7 +379,7 @@ public partial struct PedestrianMovementSystem : ISystem
                     return;
                 }
                 distance += edge.Length;
-                if (distance > QueueLine) return;
+                if (distance > CurbLookahead) return;
                 int next = step.Next.RouteIndex + i + 1;
                 if (routed && (uint)next >= (uint)path.Length) return;
                 node = routed ? path[next].Segment : edge.Next;
@@ -435,7 +470,7 @@ public partial struct PedestrianMovementSystem : ISystem
                 }
             }
 
-            return Position(segment, walker.Distance).xz;
+            return segment.Point(walker.Distance, walker.SpreadCm).xz;
         }
     }
 
@@ -443,6 +478,8 @@ public partial struct PedestrianMovementSystem : ISystem
     partial struct MoveJob : IJobEntity
     {
         [ReadOnly] public BlobAssetReference<PedestrianGraph> Graph;
+        [ReadOnly] public NativeParallelHashMap<int, WalkWindow> Open;
+        public float CloseAt;
         [ReadOnly] public NativeParallelMultiHashMap<int2, int> Grid;
         [ReadOnly] public NativeArray<int> Offsets;
         [ReadOnly] public NativeArray<Proposal> Steps;
@@ -453,13 +490,16 @@ public partial struct PedestrianMovementSystem : ISystem
             int index = Offsets[chunk] + row;
             var step = Steps[index];
             int previous = walker.Node;
-            if (step.Start.Equals(step.End) || Clear(index, step))
+            bool moved = step.Start.Equals(step.End) || Clear(index, step);
+            if (moved)
             {
                 walker = step.Next;
                 if ((uint)walker.Node >= (uint)Graph.Value.Segments.Length) return;
             }
             ref var edge = ref Graph.Value.Segments[walker.Node];
-            pose.Position = Position(edge, walker.Distance);
+            float2 position = moved ? step.End : step.Start;
+            pose.Position = new float3(position.x, math.lerp(edge.Start.y, edge.End.y,
+                math.saturate(walker.Distance / edge.Length)), position.y);
             if (!walker.Oriented || previous != walker.Node)
             {
                 pose.Rotation = quaternion.LookRotationSafe(edge.End - edge.Start, math.up());
@@ -470,7 +510,26 @@ public partial struct PedestrianMovementSystem : ISystem
         bool Clear(int index, in Proposal step)
         {
             int2 cell = Cell(step.End);
-            bool queuing = step.Curb != 0 && step.ToCurb >= QueueLine - 0.4f;
+            bool wide = step.Curb != 0 && Graph.Value.Segments[step.Curb - 1].SideIn != 0;
+            bool shared = wide && Graph.Value.Segments[step.Curb - 1].SharedCorner;
+            float gate = wide && !shared ? Apron : QueueLine;
+            bool queuing = step.Curb != 0 && step.ToCurb >= gate - 0.4f && step.ToCurb <= gate;
+            float follow = -1f;
+            if (wide && queuing)
+            {
+                // Release the group together if there is time to reach
+                // WALK. Advance rechecks the actual arm at the curb.
+                ref var crossing = ref Graph.Value.Segments[step.Curb - 1];
+                if (Open.TryGetValue(crossing.RoadIndex, out var window) &&
+                    (window.Arms & crossing.Arms) == crossing.Arms &&
+                    (window.GreenLeft - CloseAt) * step.Next.Speed > step.ToCurb + 1.2f)
+                {
+                    // Leave room for the narrow diagonal link at a shared
+                    // corner, even while the front of the group moves off.
+                    if (shared) follow = 3.4f;
+                    else queuing = false;
+                }
+            }
             float2 a = step.Ahead - step.Start;
             bool predict = !step.Ahead.Equals(step.End);
             for (int x = -1; x <= 1; ++x)
@@ -479,9 +538,10 @@ public partial struct PedestrianMovementSystem : ISystem
             {
                 if (index == neighbor) continue;
                 var other = Steps[neighbor];
-                // Reserve one waiting position per crossing direction. Release it
-                // as soon as its occupant commits, independently of the WALK timer.
-                if (queuing && step.Curb == other.Curb &&
+                // Two heads can wait together at a wide curb. Leave the
+                // perpendicular exit free while the crowd gathers behind them.
+                if (queuing && step.Curb == other.Curb && other.ToCurb > follow &&
+                    (!wide || shared || math.abs(step.Next.SpreadCm - other.Next.SpreadCm) < 72) &&
                     (step.ToCurb > other.ToCurb || (step.ToCurb == other.ToCurb &&
                         step.Owner > other.Owner))) return false;
                 // The neighbour may yield to a third walker. Never rely on it moving.
@@ -495,6 +555,20 @@ public partial struct PedestrianMovementSystem : ISystem
                 // A following walker yields to the one ahead. Break simultaneous
                 // arrivals deterministically, independent of parallel insertion order.
                 float priority = math.dot(delta, a + b);
+                // Don't start moving inward until there's a full longitudinal
+                // slot. Otherwise both walkers can be too close to take even
+                // one more step. Once committed, preserve that slot.
+                if (other.Next.Node == step.Next.Node &&
+                    (step.StartSpread > step.Next.SpreadCm || other.StartSpread > other.Next.SpreadCm))
+                {
+                    float lead = step.Next.Distance - other.Next.Distance;
+                    bool entering = step.StartSpread == WalkSegment.WidthCm && other.StartSpread == 0;
+                    bool passing = other.StartSpread == WalkSegment.WidthCm && step.StartSpread == 0;
+                    if (entering && math.abs(lead) < Spacing) return false;
+                    if (passing && math.abs(lead) < Spacing) continue;
+                    if (lead < 0 && -lead < Spacing) return false;
+                    priority = -lead;
+                }
                 if (priority < 0f || (priority == 0f && step.Owner < other.Owner)) continue;
                 if (math.distancesq(step.End, other.End) < Spacing * Spacing) return false;
                 if (!predict || math.dot(delta, a) <= 0f || math.lengthsq(b) == 0f) continue;

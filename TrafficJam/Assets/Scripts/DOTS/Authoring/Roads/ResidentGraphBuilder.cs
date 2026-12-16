@@ -91,7 +91,9 @@ public static class ResidentGraphBuilder
         builder.Construct(ref domain.TravelSeconds, travel);
         // Resolve blob offsets before asking the same planner used by standalone simulations.
         using var source = builder.CreateBlobAssetReference<PersonDomain>(Allocator.Temp);
-        builder.Construct(ref domain.NextActivity, GoapPlanner.Compile(ref source.Value));
+        var retries = new byte[actions.Length * 6];
+        builder.Construct(ref domain.NextActivity, GoapPlanner.Compile(ref source.Value, retries));
+        builder.Construct(ref domain.RetryActivity, retries);
         access.AddRange(gates);
         return builder.CreateBlobAssetReference<PersonDomain>(allocator);
     }
