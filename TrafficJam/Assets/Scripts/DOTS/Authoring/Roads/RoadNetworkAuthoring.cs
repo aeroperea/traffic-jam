@@ -103,13 +103,27 @@ public sealed class RoadNetworkAuthoring : MonoBehaviour
             AddComponent(GetEntity(TransformUsageFlags.None), new RoadNetwork { Graph = graph });
             var pedestrians = GetComponent<PedestrianAuthoring>();
             BlobAssetReference<PedestrianGraph> paths = default;
+            int walkStarts = 0;
             if (pedestrians && IsActiveAndEnabled(pedestrians))
-                paths = BakePedestrians(pedestrians, ref graph.Value);
+                paths = BakePedestrians(pedestrians, ref graph.Value, out walkStarts);
             var residents = GetComponent<ResidentAuthoring>();
             var places = new List<PlaceAccess>();
-            if (residents && IsActiveAndEnabled(residents))
+            bool planned = residents && IsActiveAndEnabled(residents) &&
                 BakeResidents(residents, ref graph.Value, paths, pedestrians ? pedestrians.speed : 1.6f, places);
             var spawner = GetComponent<TrafficSpawnerAuthoring>();
+            if (planned && spawner && IsActiveAndEnabled(spawner) && paths.IsCreated && walkStarts > 0)
+            {
+                // A zero distributed target selects entrance-only traffic.
+                int drives = spawner.distributedTarget > 0 ?
+                    Mathf.Min(spawner.distributedTarget, spawner.maxVehicles) : spawner.maxVehicles;
+                var population = new CityPopulation
+                {
+                    Residents = residents.population, WalkStarts = walkStarts, DriveStarts = drives,
+                    Current = residents.population, MaxWalkDistance = residents.maxWalkDistance
+                };
+                population.Target = population.Default;
+                AddComponent(GetEntity(TransformUsageFlags.None), population);
+            }
             if (spawner && IsActiveAndEnabled(spawner) && spawner.localParking)
             {
                 var bays = BuildAmbientBays(ref graph.Value, places, () =>
@@ -129,7 +143,7 @@ public sealed class RoadNetworkAuthoring : MonoBehaviour
             }
         }
 
-        void BakeResidents(ResidentAuthoring options, ref RoadGraph roads, BlobAssetReference<PedestrianGraph> paths,
+        bool BakeResidents(ResidentAuthoring options, ref RoadGraph roads, BlobAssetReference<PedestrianGraph> paths,
             float speed, List<PlaceAccess> places)
         {
             if (options.places != null)
@@ -147,7 +161,7 @@ public sealed class RoadNetworkAuthoring : MonoBehaviour
             catch (InvalidOperationException error)
             {
                 Debug.LogError($"Resident destinations on '{options.name}' could not bake. {error.Message}", options);
-                return;
+                return false;
             }
 
             var network = GetEntity(TransformUsageFlags.None);
@@ -159,7 +173,7 @@ public sealed class RoadNetworkAuthoring : MonoBehaviour
                 catch (InvalidOperationException error)
                 {
                     Debug.LogError($"Resident sidewalk access on '{options.name}' could not bake. {error.Message}", options);
-                    return;
+                    return false;
                 }
                 AddBlobAsset(ref routes, out _);
                 AddComponent(network, new WalkRouteCache { Routes = routes });
@@ -196,10 +210,12 @@ public sealed class RoadNetworkAuthoring : MonoBehaviour
                 AddComponent(people[i], new ResidentJourney());
                 AddComponent(people[i], new WalkRequest());
             }
+            return true;
         }
 
-        BlobAssetReference<PedestrianGraph> BakePedestrians(PedestrianAuthoring options, ref RoadGraph roads)
+        BlobAssetReference<PedestrianGraph> BakePedestrians(PedestrianAuthoring options, ref RoadGraph roads, out int count)
         {
+            count = 0;
             if (!DependsOn(options.capsulePrefab))
             {
                 Debug.LogError("Assign a pedestrian capsule prefab to the road network.", options);
@@ -218,6 +234,7 @@ public sealed class RoadNetworkAuthoring : MonoBehaviour
             AddComponent(owner, new PedestrianNetwork { Graph = paths, Prefab = population.Prefab, Speed = population.Speed });
             AddComponent(owner, population);
             var seeds = AddBuffer<PedestrianStart>(owner);
+            count = starts.Count;
             foreach (int index in starts) seeds.Add(new PedestrianStart { Segment = index });
             return paths;
         }

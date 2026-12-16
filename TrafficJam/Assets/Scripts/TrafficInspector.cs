@@ -67,7 +67,9 @@ public sealed partial class TrafficViewControls
         }
         if (selected == Entity.Null) return false;
         selectedWorld = world;
-        if (isCar && em.HasComponent<VehicleRequester>(selected))
+        if (isCar && em.HasComponent<CityDriver>(selected))
+            resident = em.GetComponentData<CityDriver>(selected).Person;
+        else if (isCar && em.HasComponent<VehicleRequester>(selected))
             resident = em.GetComponentData<VehicleRequester>(selected).Value;
         else if (!isCar && em.HasComponent<WalkPassenger>(selected))
             resident = em.GetComponentData<WalkPassenger>(selected).Resident;
@@ -78,7 +80,7 @@ public sealed partial class TrafficViewControls
         if (!inspector) BuildInspector();
         bool right = point.x < Screen.width * 0.5f;
         inspector.anchorMin = inspector.anchorMax = inspector.pivot = new Vector2(right ? 1 : 0, 1);
-        inspector.anchoredPosition = new Vector2(right ? -20 : 20, -152);
+        inspector.anchoredPosition = new Vector2(right ? -20 : 20, populationRow.gameObject.activeSelf ? -212 : -152);
         inspector.gameObject.SetActive(true);
         refreshAt = 0;
         RefreshSelection();
@@ -123,8 +125,9 @@ public sealed partial class TrafficViewControls
         }
         var em = selectedWorld.EntityManager;
         bool visible = em.Exists(selected) && em.HasComponent<LocalTransform>(selected);
-        bool linked = em.Exists(resident) && em.HasComponent<ResidentState>(resident) &&
-            em.HasComponent<ResidentJourney>(resident);
+        bool visitor = em.Exists(resident) && em.HasComponent<CityVisitor>(resident);
+        bool linked = visitor || (em.Exists(resident) && em.HasComponent<ResidentState>(resident) &&
+            em.HasComponent<ResidentJourney>(resident));
         if (!visible && !linked)
         {
             CloseInspector();
@@ -143,7 +146,7 @@ public sealed partial class TrafficViewControls
         refreshAt = Time.unscaledTime + 0.25f;
         bool parked = visible && em.HasComponent<ParkedVehicle>(selected);
         string kind = parked ? "Parked car" : isCar ? "Car" : "Pedestrian";
-        subject.text = visible ? $"{kind}  #{selected.Index}" : $"Resident  #{resident.Index}";
+        subject.text = visible ? $"{kind}  #{selected.Index}" : $"{(visitor ? "Visitor" : "Resident")}  #{resident.Index}";
         if (parked)
         {
             activity.text = "Parked at the curb";
@@ -164,7 +167,7 @@ public sealed partial class TrafficViewControls
             em.HasBuffer<PlaceAccess>(network) && em.GetComponentData<ResidentNetwork>(network).Domain.IsCreated;
         needs.gameObject.SetActive(plan);
         inspector.SetSizeWithCurrentAnchors(RectTransform.Axis.Vertical, plan ? 354 : 224);
-        if (plan) ShowPlan(em, visible && !parked);
+        if (plan) ShowPlan(em, visible && !parked, visitor);
         else
         {
             goal.text = "GOAP PLAN";
@@ -278,10 +281,11 @@ public sealed partial class TrafficViewControls
         detail.text = $"Footpath {walker.Node}";
     }
 
-    void ShowPlan(EntityManager em, bool onLeg)
+    void ShowPlan(EntityManager em, bool onLeg, bool visitor)
     {
-        var person = em.GetComponentData<ResidentState>(resident);
-        var leg = em.GetComponentData<ResidentJourney>(resident);
+        var visit = visitor ? em.GetComponentData<CityVisitor>(resident) : default;
+        var person = visitor ? visit.Person : em.GetComponentData<ResidentState>(resident);
+        var leg = visitor ? visit.Journey : em.GetComponentData<ResidentJourney>(resident);
         var policy = em.GetComponentData<ResidentNetwork>(network).Domain;
         ref var domain = ref policy.Value;
         var places = em.GetBuffer<PlaceAccess>(network, true);
@@ -312,7 +316,8 @@ public sealed partial class TrafficViewControls
                 _ => person.ActivityLeft > 0f && person.Place < domain.Places.Length ?
                     $"{ActionName(domain.Places[person.Place].Adds)}  /  {person.ActivityLeft:0.0}s left" : "Between activities"
             };
-            detail.text = leg.Status == JourneyStatus.Idle ? Place(person.Place) : $"{Place(leg.From)} to {Place(leg.To)}";
+            detail.text = leg.Status == JourneyStatus.Idle ? Place(person.Place) :
+                visitor ? $"Heading to {Place(leg.To)}" : $"{Place(leg.From)} to {Place(leg.To)}";
         }
         else if (!isCar && leg.Status == JourneyStatus.ToCar) detail.text = "Heading to the car";
         else if (!isCar && leg.Status == JourneyStatus.FromCar) detail.text = "Last walk from parking";
@@ -332,10 +337,20 @@ public sealed partial class TrafficViewControls
         if (person.Goal == PersonFact.None || next >= domain.Places.Length ||
             leg.Status == JourneyStatus.Failed || (leg.Status == JourneyStatus.Idle && person.ActivityLeft <= 0f))
         {
-            steps.text = person.Goal == PersonFact.None ? "No active plan" : "Waiting to replan";
+            steps.text = person.Goal == PersonFact.None ? $"Finished at {Place(person.Place)}" : "Waiting to replan";
             return;
         }
         var action = domain.Places[next];
+        if (visitor && visit.OutsideExit >= 0)
+        {
+            string purpose = action.Adds switch
+            {
+                PersonFact.Fed => "Eat outside town", PersonFact.Paid => "Work, then buy a meal",
+                PersonFact.Rested => "Rest at home", _ => "Visit a stadium out of town"
+            };
+            steps.text = $"1    Leave via exit {visit.OutsideExit}\n2    {purpose}";
+            return;
+        }
         string plan = $"1    {ActionName(action.Adds)} at {Place(next)}";
         var facts = ((person.Facts & ~action.Removes) | action.Adds) & PersonFact.Paid;
         if ((action.Adds & person.Goal) == 0 &&

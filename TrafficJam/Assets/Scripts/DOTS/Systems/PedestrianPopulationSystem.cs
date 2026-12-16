@@ -25,6 +25,15 @@ public partial struct PedestrianPopulationSystem : ISystem
         if (loaded && !SystemAPI.HasSingleton<PedestrianPopulation>()) return;
         if (!walkers.IsEmptyIgnoreFilter) state.EntityManager.DestroyEntity(walkers);
         if (!loaded) return;
+        // A city with a GOAP domain uses these seeds as trip origins. Keep
+        // the circuit-only provider available for standalone road scenes.
+        if (SystemAPI.HasSingleton<CityPopulation>())
+        {
+            SystemAPI.GetSingleton<EndFixedStepSimulationEntityCommandBufferSystem.Singleton>()
+                .CreateCommandBuffer(state.WorldUnmanaged)
+                .RemoveComponent<PedestrianPopulation>(SystemAPI.GetSingletonEntity<PedestrianPopulation>());
+            return;
+        }
         state.Dependency = new Populate
         {
             Commands = SystemAPI.GetSingleton<EndFixedStepSimulationEntityCommandBufferSystem.Singleton>()

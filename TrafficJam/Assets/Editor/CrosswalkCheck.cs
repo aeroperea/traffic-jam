@@ -41,7 +41,7 @@ public sealed class CrosswalkCheck : IDisposable
     BlobAssetReference<PedestrianGraph> paths;
     readonly Dictionary<Entity, (PedestrianState State, float3 Position)> previous = new();
     readonly HashSet<Entity> moved = new();
-    readonly HashSet<Entity> ambient = new();
+    readonly HashSet<Entity> guests = new();
     readonly HashSet<int> waitedAt = new(), finishedAt = new(), sharedAt = new();
     readonly byte[] previouslyOpen, previouslyBlocked, vehicleArms, parallelWalks;
     readonly byte[] leftExits, rightExits;
@@ -240,7 +240,18 @@ public sealed class CrosswalkCheck : IDisposable
         foreach (var walker in pedestrians)
         {
             var position = em.GetComponentData<LocalTransform>(walker).Position;
-            if (em.HasComponent<PedestrianPopulationSystem.DemoWalker>(walker)) ambient.Add(walker);
+            if (!em.HasComponent<WalkPassenger>(walker)) Assert.Fail($"Unplanned walker {walker}");
+            var person = em.GetComponentData<WalkPassenger>(walker).Resident;
+            if (em.HasComponent<CityVisitor>(person))
+            {
+                guests.Add(walker);
+                var guest = em.GetComponentData<CityVisitor>(person);
+                if (guest.Person.Goal == PersonFact.None || guest.OutsideExit >= 0 ||
+                    (guest.Journey.Status != JourneyStatus.Walking && guest.Journey.Status != JourneyStatus.FromCar))
+                    Assert.Fail($"Walker {walker} has no active local goal.");
+            }
+            else if (!em.HasComponent<ResidentState>(person) || em.GetComponentData<ResidentState>(person).Goal == PersonFact.None)
+                Assert.Fail($"No resident plan for walker {walker}");
             for (int n = 0; n < seen; n++)
                 if (math.distancesq(position, positions[n]) < 0.699f * 0.699f)
                     Assert.Fail($"Walker overlap on sample {samples} at {position} and {positions[n]}, nodes " +
@@ -392,6 +403,18 @@ public sealed class CrosswalkCheck : IDisposable
     void CheckVehicle(Entity entity, in Footprint pose, Dictionary<int, JunctionSignal> byRoad)
     {
         var trip = em.GetComponentData<VehicleTrip>(entity);
+        if (!em.HasComponent<CityDriver>(entity)) Assert.Fail($"No driver for trip {trip.Id}.");
+        var driver = em.GetComponentData<CityDriver>(entity).Person;
+        if (em.HasComponent<CityVisitor>(driver))
+        {
+            var visitor = em.GetComponentData<CityVisitor>(driver);
+            if (visitor.Person.Goal == PersonFact.None || visitor.Car != entity ||
+                visitor.Journey.Status != JourneyStatus.InTransit ||
+                (trip.StopAtCurb == 0 ? visitor.OutsideExit != trip.DestinationLane : visitor.OutsideExit >= 0))
+                Assert.Fail($"Visitor plan mismatch on trip {trip.Id}");
+        }
+        else if (!em.HasComponent<ResidentState>(driver) || em.GetComponentData<ResidentState>(driver).Goal == PersonFact.None)
+            Assert.Fail($"No resident goal on trip {trip.Id}.");
         if (trip.Status != TripStatus.Driving) return;
         var car = em.GetComponentData<VehicleState>(entity);
         var route = em.GetBuffer<RouteLane>(entity, true);
@@ -662,8 +685,8 @@ public sealed class CrosswalkCheck : IDisposable
             $"{finishedAt.Count} signals, {redTurns.Count} right turns on red, {clearanceChecks} clearance checks. " +
             $"{movingTogether} moving pedestrian observations alongside parallel cars at {sharedAt.Count} junctions. " +
             $"Parked cars checked against {parkedCarChecks} vehicles and {parkedWalkerChecks} pedestrians.");
-        Assert.AreEqual(106, ambient.Count, "Expected two capsules per walking circuit.");
-        Assert.IsTrue(ambient.IsSubsetOf(moved), "Some background pedestrians never moved.");
+        Assert.GreaterOrEqual(guests.Count, 106, "Expected visitor trips from across the city.");
+        Assert.GreaterOrEqual(guests.Count - CountStationaryGuests(), 106, "Too few planned walkers moved.");
         Assert.AreEqual(16, waitedAt.Count, "Expected pedestrians waiting at each closed crossing.");
         Assert.AreEqual(16, finishedAt.Count, "Expected completed crossings at every signal.");
         Assert.Greater(movingTogether, 0, "No pedestrian moved across a junction alongside a moving straight car.");
@@ -671,6 +694,13 @@ public sealed class CrosswalkCheck : IDisposable
         Assert.Greater(clearanceChecks, 0L);
         Assert.Greater(parkedCarChecks, 0L);
         Assert.Greater(parkedWalkerChecks, 0L);
+    }
+
+    int CountStationaryGuests()
+    {
+        int count = 0;
+        foreach (var guest in guests) if (!moved.Contains(guest)) ++count;
+        return count;
     }
 }
 #endif

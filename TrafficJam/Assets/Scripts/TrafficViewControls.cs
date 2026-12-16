@@ -1,4 +1,5 @@
 using System.Globalization;
+using Unity.Entities;
 using UnityEngine;
 using UnityEngine.EventSystems;
 using UI = UnityEngine.UI;
@@ -30,6 +31,13 @@ public sealed partial class TrafficViewControls : MonoBehaviour
     Canvas hud;
     RectTransform toolbar, hint;
     UI.Slider speed;
+    UI.Slider population;
+    UI.Text count;
+    RectTransform populationRow;
+    Entity cityOwner;
+    World cityWorld;
+    float nextPopulationRead;
+    int livePopulation = -1, targetPopulation = -1;
     UI.Text rate, pauseText, cameraText;
     Sprite rounded;
     Font font;
@@ -47,6 +55,9 @@ public sealed partial class TrafficViewControls : MonoBehaviour
 
     void OnDisable()
     {
+        cityWorld = null;
+        cityOwner = Entity.Null;
+        nextPopulationRead = 0;
         ResetControls();
         if (hud) hud.gameObject.SetActive(false);
     }
@@ -153,6 +164,11 @@ public sealed partial class TrafficViewControls : MonoBehaviour
 
     void Update()
     {
+        if (Time.unscaledTime >= nextPopulationRead)
+        {
+            nextPopulationRead = Time.unscaledTime + 0.25f;
+            RefreshPopulation();
+        }
         if (Time.timeScale != displayed)
         {
             ownsTime = false;
@@ -230,6 +246,7 @@ public sealed partial class TrafficViewControls : MonoBehaviour
         Image(Rect(toolbar, "Divider", 444, 18, 1, 32), Surface, false);
         cameraText = Button("CameraButton", "Fly camera", 461, 135, true, ToggleCamera);
         hint = Panel(safe, "FlightHint", 96, 42);
+        BuildPopulation();
         string accent = ColorUtility.ToHtmlStringRGB(Mint);
         Label(hint, "Keys", $"<color=#{accent}>WASD</color>  Move      <color=#{accent}>Q / E</color>  Down / up      " +
             $"<color=#{accent}>Shift</color>  Boost      <color=#{accent}>Hold RMB</color>  Look",
@@ -238,28 +255,110 @@ public sealed partial class TrafficViewControls : MonoBehaviour
 
     void BuildSlider()
     {
-        var hit = Rect(toolbar, "SpeedSlider", 196, 12, 164, 44);
-        Image(hit, Color.clear, true);
-        speed = hit.gameObject.AddComponent<UI.Slider>();
+        speed = Slider(toolbar, "SpeedSlider", 196, 12, 164);
         speed.minValue = 0f;
         speed.maxValue = MaxSpeed;
-        var track = Rect(hit, "Track", 10, 19, 144, 6);
-        Image(track, Rail, false, 3);
         for (int i = 0; i <= MaxSpeed; ++i)
         {
-            var mark = Rect(hit, "SpeedMark", 9 + Mathf.RoundToInt(144f * i / MaxSpeed), 34, 2, 4);
+            var mark = Rect(speed.transform, "SpeedMark", 9 + Mathf.RoundToInt(144f * i / MaxSpeed), 34, 2, 4);
             Image(mark, i == 1 ? Mint : Muted, false);
         }
+        speed.onValueChanged.AddListener(SetSpeed);
+    }
+
+    UI.Slider Slider(Transform parent, string title, int x, int top, int width)
+    {
+        var hit = Rect(parent, title, x, top, width, 44);
+        Image(hit, Color.clear, true);
+        var slider = hit.gameObject.AddComponent<UI.Slider>();
+        var track = Rect(hit, "Track", 10, 19, width - 20, 6);
+        Image(track, Rail, false, 3);
         var fill = Rect(track, "Fill", 0, 0, 0, 0);
         fill.pivot = Vector2.one * 0.5f;
         Image(fill, Mint, false, 3);
-        var rail = Rect(hit, "HandleArea", 10, 12, 144, 20);
+        var rail = Rect(hit, "HandleArea", 10, 12, width - 20, 20);
         var handle = Rect(rail, "Handle", 0, 0, 20, 0);
         handle.pivot = Vector2.one * 0.5f;
-        speed.fillRect = fill;
-        speed.handleRect = handle;
-        Style(speed, Image(handle, White, false, 10));
-        speed.onValueChanged.AddListener(SetSpeed);
+        slider.fillRect = fill;
+        slider.handleRect = handle;
+        Style(slider, Image(handle, White, false, 10));
+        return slider;
+    }
+
+    void BuildPopulation()
+    {
+        populationRow = Rect(toolbar, "Population", 0, 66, Width, 62);
+        Image(Rect(populationRow, "Divider", 16, 0, Width - 32, 1), Surface, false);
+        Label(populationRow, "Caption", "PEOPLE   LIVE / TARGET", 12, 5, 162, 18, 13, Muted);
+        count = Label(populationRow, "Count", "", 12, 22, 162, 32, 21, Mint);
+        population = Slider(populationRow, "PopulationSlider", 182, 7, 280);
+        population.wholeNumbers = true;
+        population.onValueChanged.AddListener(SetPopulation);
+        var resetBox = Rect(populationRow, "ResetPopulation", 478, 8, 118, 42);
+        var reset = resetBox.gameObject.AddComponent<UI.Button>();
+        Style(reset, Image(resetBox, Surface, true, 9));
+        reset.onClick.AddListener(() =>
+        {
+            if (TryPopulation(out var city)) SetPopulation(city.Default);
+        });
+        Label(resetBox, "Label", "Default", 0, 0, 118, 42, 17, White);
+        populationRow.gameObject.SetActive(false);
+    }
+
+    bool TryPopulation(out CityPopulation city)
+    {
+        city = default;
+        var world = World.DefaultGameObjectInjectionWorld;
+        if (world == null || !world.IsCreated) return false;
+        var em = world.EntityManager;
+        if (world != cityWorld || !em.Exists(cityOwner) || !em.HasComponent<CityPopulation>(cityOwner))
+        {
+            using var query = em.CreateEntityQuery(ComponentType.ReadOnly<CityPopulation>());
+            if (query.CalculateEntityCount() != 1) return false;
+            cityWorld = world;
+            cityOwner = query.GetSingletonEntity();
+        }
+        city = em.GetComponentData<CityPopulation>(cityOwner);
+        return true;
+    }
+
+    void RefreshPopulation()
+    {
+        bool loaded = TryPopulation(out var city);
+        if (loaded != populationRow.gameObject.activeSelf)
+        {
+            populationRow.gameObject.SetActive(loaded);
+            toolbar.sizeDelta = new Vector2(Width, loaded ? 128 : 68);
+            hint.anchoredPosition = new Vector2(0, loaded ? -156 : -96);
+        }
+        if (!loaded) return;
+        if (population.maxValue != city.Maximum || population.minValue != city.Residents)
+        {
+            // Changing the slider bounds clamps its value and can notify listeners.
+            population.onValueChanged.RemoveListener(SetPopulation);
+            population.maxValue = city.Maximum;
+            population.minValue = city.Residents;
+            population.onValueChanged.AddListener(SetPopulation);
+        }
+        population.SetValueWithoutNotify(city.Target);
+        ShowPopulation(city);
+    }
+
+    void ShowPopulation(CityPopulation city)
+    {
+        if (livePopulation == city.Current && targetPopulation == city.Target) return;
+        livePopulation = city.Current;
+        targetPopulation = city.Target;
+        count.text = $"{livePopulation} / {targetPopulation}";
+    }
+
+    void SetPopulation(float value)
+    {
+        if (!TryPopulation(out var city)) return;
+        city.Target = Mathf.Clamp(Mathf.RoundToInt(value), city.Residents, city.Maximum);
+        cityWorld.EntityManager.SetComponentData(cityOwner, city);
+        population.SetValueWithoutNotify(city.Target);
+        ShowPopulation(city);
     }
 
     RectTransform Panel(RectTransform parent, string title, int top, int height)

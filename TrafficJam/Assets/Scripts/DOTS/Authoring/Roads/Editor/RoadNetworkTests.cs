@@ -133,8 +133,58 @@ public class RoadNetworkTests
             using var legacy = em.CreateEntityQuery(ComponentType.ReadOnly<MoveNode>());
             Assert.AreEqual(0, legacy.CalculateEntityCount(), "Network roads should not duplicate the node buffers.");
             yield return CheckFleet(em, networks.GetSingletonEntity());
-            yield return CityRushCheck.Run(em, networks.GetSingletonEntity());
             yield return CheckView();
+            yield return CheckPopulation(em, networks.GetSingletonEntity());
+            yield return CityRushCheck.Run(em, networks.GetSingletonEntity());
+        }
+    }
+
+    static IEnumerator CheckPopulation(EntityManager em, Entity owner)
+    {
+        var row = GameObject.Find("TrafficHUD/SafeArea/Toolbar/Population").transform;
+        var slider = row.Find("PopulationSlider").GetComponent<UnityEngine.UI.Slider>();
+        var reset = row.Find("ResetPopulation").GetComponent<UnityEngine.UI.Button>();
+        var city = em.GetComponentData<CityPopulation>(owner);
+        Assert.AreEqual(city.Default, city.Target);
+        using var guests = em.CreateEntityQuery(ComponentType.ReadOnly<CityVisitor>());
+        int before = guests.CalculateEntityCount();
+        float oldStep = Time.captureDeltaTime;
+        try
+        {
+            Time.captureDeltaTime = 0.125f;
+            Set(1f);
+            Assert.AreEqual(city.Maximum, em.GetComponentData<CityPopulation>(owner).Target);
+            int peak = 0;
+            for (int i = 0; i < 240; ++i)
+            {
+                yield return null;
+                int live = guests.CalculateEntityCount() + city.Residents;
+                peak = math.max(peak, live);
+                Assert.LessOrEqual(live, city.Maximum, "Visitor arrivals exceeded the target.");
+                if (live == city.Maximum) break;
+            }
+            int raised = guests.CalculateEntityCount();
+            Assert.AreEqual(city.Maximum, peak, "Population never filled the requested slots.");
+            Assert.Greater(raised, before, "Increasing the population must add real people.");
+            Set(0f);
+            Assert.AreEqual(city.Residents, em.GetComponentData<CityPopulation>(owner).Target);
+            for (int i = 0; i < 80; ++i) yield return null;
+            int reduced = guests.CalculateEntityCount();
+            Assert.Less(reduced, raised, "Reducing the population must stop replacing departing visitors.");
+            Press(reset);
+            Assert.AreEqual(city.Default, em.GetComponentData<CityPopulation>(owner).Target);
+            Debug.Log($"POPULATION live visitors {before} to {raised} to {reduced}, target restored to {city.Default}.");
+        }
+        finally { Time.captureDeltaTime = oldStep; }
+
+        void Set(float fraction)
+        {
+            Canvas.ForceUpdateCanvases();
+            var rail = (RectTransform)slider.handleRect.parent;
+            var p = new Vector3(Mathf.Lerp(rail.rect.xMin, rail.rect.xMax, fraction), rail.rect.center.y);
+            var pointer = PointAt(slider.gameObject, rail.TransformPoint(p));
+            Assert.IsTrue(ExecuteEvents.Execute(slider.gameObject, pointer, ExecuteEvents.pointerDownHandler));
+            ExecuteEvents.Execute(slider.gameObject, pointer, ExecuteEvents.pointerUpHandler);
         }
     }
 
@@ -202,7 +252,7 @@ public class RoadNetworkTests
                 if (pedestrian)
                 {
                     var id = em.GetComponentData<WalkPassenger>(agent).Resident;
-                    if (!em.HasComponent<ResidentState>(id)) continue;
+                    if (!em.HasComponent<CityVisitor>(id)) continue;
                     // Look down onto the sidewalk from above instead of
                     // moving a shallow fly camera through nearby buildings.
                     camera.transform.rotation = Quaternion.Euler(67f, 0f, 0f);
@@ -219,16 +269,16 @@ public class RoadNetworkTests
                     controls.CloseInspector();
                     continue;
                 }
-                Assert.AreEqual(pedestrian, popup.Find("Needs").gameObject.activeSelf);
+                Assert.IsTrue(popup.Find("Needs").gameObject.activeSelf);
                 Assert.IsNotEmpty(Text("Activity"));
-                StringAssert.StartsWith(pedestrian ? "1    " : "Ambient", Text("Steps"));
+                StringAssert.StartsWith("1    ", Text("Steps"));
                 Assert.IsFalse(controls.InspectAt(popup.TransformPoint(((RectTransform)popup).rect.center)));
                 CaptureView(camera, pedestrian ? "TrafficInspector" : "TrafficCar");
                 Press(popup.Find("Close").GetComponent<UnityEngine.UI.Button>());
                 Assert.IsFalse(popup.gameObject.activeSelf);
                 return;
             }
-            Assert.Fail(pedestrian ? "Could not inspect a walking resident." : "Could not inspect a car.");
+            Assert.Fail(pedestrian ? "Could not inspect a walking visitor." : "Could not inspect a car.");
         }
         finally
         {
@@ -350,6 +400,14 @@ public class RoadNetworkTests
         using var cars = em.CreateEntityQuery(ComponentType.ReadOnly<Car>(), ComponentType.ReadOnly<VehicleTrip>());
         using var pedestrians = new CrosswalkCheck(em);
         using var residents = new ResidentTripCheck(em, network);
+        using var guests = em.CreateEntityQuery(typeof(CityVisitor));
+        var walked = new HashSet<Entity>();
+        var parkedWalks = new HashSet<Entity>();
+        var visits = new Dictionary<Entity, PersonFact>();
+        var finishedWalks = new HashSet<Entity>();
+        var finishedDrives = new HashSet<Entity>();
+        var incoming = new HashSet<Entity>();
+        var throughTrips = new HashSet<Entity>();
         using var signals = em.CreateEntityQuery(ComponentType.ReadOnly<JunctionSignal>());
         using var controllers = signals.ToEntityArray(Allocator.Persistent);
         Assert.AreEqual(16, controllers.Length);
@@ -412,6 +470,51 @@ public class RoadNetworkTests
                 TrafficClearanceCheck.AssertSeparated(em, vehicles);
                 pedestrians.Sample(vehicles, byRoad);
                 residents.Sample(vehicles);
+                if (frame % 2 == 0)
+                {
+                    using var ids = guests.ToEntityArray(Allocator.Temp);
+                    using var people = guests.ToComponentDataArray<CityVisitor>(Allocator.Temp);
+                    int drivingNow = 0, walkingNow = 0;
+                    for (int k = 0; k < ids.Length; ++k)
+                    {
+                        var guest = people[k];
+                        var id = ids[k];
+                        if (guest.OutsideExit >= 0) throughTrips.Add(id);
+                        if (guest.Journey.Status == JourneyStatus.InTransit)
+                        {
+                            ++drivingNow;
+                            if (em.HasComponent<WalkRequest>(id)) Assert.Fail("A motorist reserved walking data.");
+                            if (guest.OutsideExit < 0 && em.HasComponent<VehicleTrip>(guest.Car))
+                            {
+                                int lane = em.GetComponentData<VehicleTrip>(guest.Car).StartLane;
+                                for (int n = 0; n < graph.Value.Entrances.Length; ++n)
+                                    if (lane == graph.Value.Entrances[n]) incoming.Add(id);
+                            }
+                            continue;
+                        }
+                        var request = em.GetComponentData<WalkRequest>(id);
+                        if (request.Status == WalkStatus.Failed) Assert.Fail($"No walk for visitor {id}");
+                        if (request.Status == WalkStatus.Walking)
+                        {
+                            ++walkingNow;
+                            walked.Add(id);
+                            if (guest.Journey.Status == JourneyStatus.FromCar) parkedWalks.Add(id);
+                        }
+                        if (guest.Person.ActivityLeft > 0f && walked.Contains(id)) visits[id] = guest.Person.Goal;
+                        if (guest.Person.Goal == PersonFact.None && visits.TryGetValue(id, out var need))
+                        {
+                            Assert.AreEqual(JourneyStatus.Idle, guest.Journey.Status);
+                            Assert.Zero(guest.Person.ActivityLeft);
+                            Assert.Zero(need == PersonFact.Fed ? guest.Person.Hunger :
+                                need == PersonFact.Rested ? guest.Person.Fatigue : guest.Person.Boredom);
+                            if (parkedWalks.Contains(id)) finishedDrives.Add(id);
+                            else if (guest.Car == Entity.Null) finishedWalks.Add(id);
+                        }
+                    }
+                    if (frame % 480 == 0)
+                        Debug.Log($"VISITORS {frame / 8}s, population {ids.Length + 48}, driving {drivingNow}, walking {walkingNow}, " +
+                            $"visits {visits.Count}, walks from parking {parkedWalks.Count}, outbound {throughTrips.Count}");
+                }
                 heads.Clear();
                 foreach (var entity in vehicles)
                 {
@@ -639,6 +742,15 @@ public class RoadNetworkTests
         }
         finally { Time.captureDeltaTime = originalStep; }
         Assert.IsTrue(checkedDriver, "No resident driver could be inspected.");
+        incoming.IntersectWith(finishedDrives);
+        Debug.Log($"VISITORS {walked.Count} walked, {parkedWalks.Count} walked from parking, " +
+            $"{visits.Count} reached activities, observed need resets for {finishedWalks.Count} walkers and " +
+            $"{finishedDrives.Count} drivers including {incoming.Count} arrivals from outside town, {throughTrips.Count} outbound.");
+        Assert.Greater(incoming.Count, 0, "No arriving driver parked, walked to the door and fulfilled a need.");
+        Assert.Greater(parkedWalks.Count, 0);
+        Assert.Greater(finishedWalks.Count, 0);
+        Assert.Greater(finishedDrives.Count, 0);
+        Assert.Greater(throughTrips.Count, 0);
 
         int finished = 0, laps = 0;
         foreach (var car in exits) if (!em.Exists(car)) ++finished;
