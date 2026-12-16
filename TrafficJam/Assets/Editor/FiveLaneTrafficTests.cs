@@ -254,6 +254,18 @@ public class FiveLaneTrafficTests
         em.SetComponentData(light, staged);
         observe.Update(world.Unmanaged);
         Assert.IsTrue(Step().IsWaitingTurn(1), "A fresh near-lane conflict must replace the last snapshot.");
+        if (right && across == -9f)
+        {
+            em.SetComponentData(car, new VehicleState { LaneId = connector, RouteIndex = 1, Distance = 0.2f });
+            foreach (float x in new[] { -6f, -9f })
+            {
+                em.SetComponentData(light, staged);
+                em.SetComponentData(walker, new PedestrianState { Crossing = true, Speed = 2.4f,
+                    Distance = math.abs(x - start) });
+                observe.Update(world.Unmanaged);
+                Assert.AreEqual(x == -6f, Step().IsWaitingTurn(1), "A longer gap is needed at the start of the bend.");
+            }
+        }
     }
 
     [TestCase(1, -7f, true,  false, false)]
@@ -397,8 +409,9 @@ public class FiveLaneTrafficTests
         Assert.Greater(em.GetComponentData<VehicleMotionLimit>(follower).TargetSpeed, 0);
     }
 
-    [Test]
-    public void ACommittedRightOnRedKeepsItsIdentityBesideAnIndependentGreen()
+    [TestCase(10, false)]
+    [TestCase(12, true)]
+    public void ACommittedRightOnRedKeepsItsIdentityBesideAnIndependentGreen(int exitLane, bool independent)
     {
         Build(northbound: true, eastRight: true);
         var right = Add(3, 28, 1, 7, 10);
@@ -406,14 +419,59 @@ public class FiveLaneTrafficTests
         var lightState = new JunctionSignal { RoadIndex = 1, OccupantTripId = 3, RightOnRedTripId = 3 };
         em.SetComponentData(light, lightState);
         Add(1, 28, 0, 5, 9);
-        Add(2, 28, 3, 6, 12);
+        Add(2, 28, 3, 6, exitLane);
         var signal = Step();
         Assert.IsTrue(signal.HasGrant(1) && signal.HasGrant(3));
-        Assert.IsFalse(signal.HasGrant(2));
+        Assert.AreEqual(independent, signal.HasGrant(2));
         Assert.AreEqual(3, signal.RightOnRedTripId);
         var next = Step();
         Assert.IsTrue(next.HasGrant(1) && next.HasGrant(3));
         Assert.AreEqual(3, next.RightOnRedTripId);
+    }
+
+    [Test]
+    public void GreenRightUsesTheCornerAsSoonAsTheThroughLeaderClearsIt()
+    {
+        Build();
+        var leader = Add(1, 28, 0, 5, 9);
+        var right = Add(2, 28, 0, 7, 20);
+        em.SetComponentData(leader, new VehicleState { LaneId = 5, RouteIndex = 1, Distance = 12 });
+        Assert.IsFalse(Step().HasGrant(2));
+        em.SetComponentData(leader, new VehicleState { LaneId = 5, RouteIndex = 1, Distance = 15 });
+        Assert.IsTrue(Step().HasGrant(2));
+        Assert.GreaterOrEqual(em.GetComponentData<VehicleMotionLimit>(right).TargetSpeed, 5.5f);
+    }
+
+    [TestCase(0f)]
+    [TestCase(5.5f)]
+    public void UnobstructedGreenRightHasNoDwellAtTheLine(float speed)
+    {
+        Build();
+        var right = Add(1, 28, 0, 7, 20);
+        em.SetComponentData(right, new VehicleState { LaneId = 0, Distance = 28, Speed = speed });
+        var signal = Step();
+        Assert.IsTrue(signal.HasGrant(1));
+        Assert.IsFalse(signal.IsWaitingTurn(1));
+        Assert.Zero(signal.RightOnRedTripId);
+        var limit = em.GetComponentData<VehicleMotionLimit>(right);
+        Assert.GreaterOrEqual(limit.TargetSpeed, 5.5f);
+        Assert.Greater(limit.MaxAdvance, 2f);
+        Assert.Greater(KinematicMovementSystem.Propose(speed, limit.TargetSpeed, 4.8f, 6f, 0.05f).Advance, 0f);
+    }
+
+    [TestCase(13, 9)]
+    [TestCase(9, 13)]
+    public void GreenRightCanFollowAnotherRightBeforeAPlannedShift(int first, int second)
+    {
+        Build();
+        var leader = Add(1, 28, 0, 7, first);
+        var right = Add(2, 28, 0, 7, second);
+        em.SetComponentData(leader, new VehicleState { LaneId = 7, RouteIndex = 1, Distance = 8 });
+        var block = Add(3, 10, 11);
+        Assert.IsFalse(Step().HasGrant(2));
+        em.DestroyEntity(block);
+        Assert.IsTrue(Step().HasGrant(2));
+        Assert.AreEqual(4.2f, em.GetComponentData<VehicleMotionLimit>(right).MaxAdvance, 0.001f);
     }
 
     [Test]
@@ -455,10 +513,13 @@ public class FiveLaneTrafficTests
         Assert.AreEqual(1, Step().OccupantTripId);
         Assert.AreEqual(0, em.GetComponentData<VehicleMotionLimit>(second).MaxAdvance);
         em.SetComponentData(first, new VehicleState { LaneId = 5, RouteIndex = 1, Distance = 4 });
-        Assert.IsFalse(Step().HasGrant(2));
-        em.SetComponentData(first, new VehicleState { LaneId = 5, RouteIndex = 1, Distance = 14 });
         Assert.IsTrue(Step().HasGrant(2));
-        em.SetComponentData(second, new VehicleState { LaneId = 6, RouteIndex = 1, Distance = 6 });
+        Assert.Greater(em.GetComponentData<VehicleMotionLimit>(second).TargetSpeed, 0f);
+        em.SetComponentData(first, new VehicleState { LaneId = 5, RouteIndex = 1, Distance = 22 });
+        em.SetComponentData(second, new VehicleState { LaneId = 6, RouteIndex = 1, Distance = 18 });
+        Assert.IsTrue(Step().HasGrant(2));
+        Assert.Zero(em.GetComponentData<VehicleMotionLimit>(second).MaxAdvance);
+        em.SetComponentData(first, new VehicleState { LaneId = 5, RouteIndex = 1, Distance = 26 });
         Step();
         Assert.AreEqual(1.2f, em.GetComponentData<VehicleMotionLimit>(second).MaxAdvance, 0.001f);
         em.SetComponentData(first, new VehicleState { LaneId = curbExit, RouteIndex = 2, Distance = 4 });

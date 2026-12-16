@@ -498,7 +498,7 @@ public partial struct VehicleTrafficSystem : ISystem
                     car.Waiting = car.Movement == 1 || (car.Movement == 3 && (protectedArms & car.Arms) != 0);
                     ThroughHold hold;
                     if (active.Length >= JunctionSignal.MaxGrants) hold = ThroughHold.Capacity;
-                    else if (redTurn != 0 && car.Movement != 2) hold = ThroughHold.RedTurn;
+                    else if (redTurn != 0 && car.Movement == 1) hold = ThroughHold.RedTurn;
                     else if (car.Movement == 2 ? ThroughWalkBlocked(car, signal, protectedArms) :
                         (protectedArms & car.EntryArm) != 0)
                         hold = ThroughHold.Crossing;
@@ -509,7 +509,7 @@ public partial struct VehicleTrafficSystem : ISystem
                         if (hold == ThroughHold.None) hold = ExitBlock(car, reserved, shared);
                     }
                     if (hold == ThroughHold.None) active.Add(car);
-                    else if (car.Movement == 2)
+                    else if (car.Movement == 2 || car.Movement == 3)
                         signal.RecordHold(car.From, IsInner(car.Approach), hold);
                 }
                 if (active.Length == 0 && allowRed)
@@ -595,19 +595,25 @@ public partial struct VehicleTrafficSystem : ISystem
             if (car.Movement == 1) return (signal.InnerClear & exit) != 0;
             if ((signal.CurbClear & exit) != 0) return true;
 
-            // Use a distant approaching walker's gap only from the pull-up
-            // point. From rest, even the longest body clears in under 3 s
-            // at 3.5 m/s² and 5.5 m/s. The walk snapshot allows 3.5 s.
-            if ((signal.CurbGap & exit) == 0 || car.Phase != ApproachPhase.Inside ||
-                car.Distance < 5.8f || Settings.Acceleration < 3.5f || Settings.CruiseSpeed < 5.5f ||
+            // From rest, 13.5 m of bend plus 3.3 m of rear overhang takes
+            // at most 3.85 s at 3.5 m/s² up to 5.5 m/s. Releasing at the
+            // start of the bend needs 4.5 s, near the yield point 3.5 s.
+            int gap = car.Distance < 5.8f ? signal.CurbLongGap : signal.CurbGap;
+            if ((gap & exit) == 0 || car.Phase != ApproachPhase.Inside ||
+                Settings.Acceleration < 3.5f || Settings.CruiseSpeed < 5.5f || Settings.Braking < 5f ||
                 car.Body > RoadGraph.CityMaxLength || DeltaTime > 0.125f) return false;
             ref var graph = ref Graph.Value;
             ref var bend = ref graph.Lanes[car.ConnectorLane];
             if (bend.SpeedLimitKph < 20 || bend.Length > 13.5f || (uint)car.Exit >= graph.Lanes.Length ||
-                graph.Lanes[car.Exit].SpeedLimitKph < 20 || graph.Crossover(car.Exit).x >= 0 ||
-                RearBlocks(car.Exit, 0f, car.Body + Settings.MinGap)) return false;
+                graph.Lanes[car.Exit].SpeedLimitKph < 20 || graph.Lanes[car.Exit].Length < 20f) return false;
+            // Leave enough runout to maintain turn speed until the rear is clear.
+            float room = car.Body + Settings.MinGap + 3.1f;
+            int2 sweep = graph.Crossover(car.Exit);
+            if (RearBlocks(car.Exit, 0f, room) || (sweep.x >= 0 &&
+                (RearBlocks(sweep.x, 0f, room + 1f) || RearBlocks(sweep.y, 0f, room + 1f)))) return false;
             for (int i = 0; i < active.Length; ++i)
-                if (active[i].TripId != car.TripId && active[i].ConnectorLane == car.ConnectorLane) return false;
+                if (active[i].TripId != car.TripId && (active[i].ConnectorLane == car.ConnectorLane ||
+                    (sweep.x >= 0 && active[i].To == car.To && !active[i].Waiting))) return false;
             return true;
         }
 
@@ -665,12 +671,25 @@ public partial struct VehicleTrafficSystem : ISystem
             {
                 var other = active[i];
                 if (other.TripId == car.TripId) return ThroughHold.SharedQueue;
+                // On the city grid, right turns at different corners are
+                // disjoint. A through leader leaving the same curb lane
+                // only needs to clear the corner (8.5 m radius plus the
+                // turning vehicle's half diagonal and a safety allowance).
+                if (car.Movement == 3)
+                {
+                    if (other.Movement == 3 && other.From != car.From) continue;
+                    if (other.Movement == 2 && other.From != car.From && other.To != car.To) continue;
+                    if (other.Movement == 2 && other.Approach == car.Approach &&
+                        other.Phase == ApproachPhase.Inside && other.Distance - other.Body * 0.5f >= 12.5f) continue;
+                }
+                if (car.Movement == 2 && other.Movement == 3 && SeparateTurns(car, other)) continue;
+                if (car.Movement == 3 && other.Movement == 2 && SeparateTurns(other, car)) continue;
                 if (car.Movement == 2 && ClearOfThrough(other, car)) continue;
                 if (car.EntrySide == other.EntrySide && car.Movement == 2 && other.Movement == 2)
                 {
-                    // A planned weave starts AFTER the straight connector. On
-                    // parallel paths, only give a shared exit to a staggered
-                    // follower. LimitJob preserves this lead even under braking.
+                    // Both paths are straight until the exit. Once the leader
+                    // enters, let the parallel car start. LimitJob builds the
+                    // stagger before either car reaches the weave.
                     int2 current = graph.Crossover(car.Exit), previous = graph.Crossover(other.Exit);
                     int start = current.x >= 0 ? current.x : BaseLane(ref graph, car.Exit);
                     int ahead = previous.x >= 0 ? previous.x : BaseLane(ref graph, other.Exit);
@@ -685,9 +704,7 @@ public partial struct VehicleTrafficSystem : ISystem
                             graph.OtherLane(car.Approach) != other.Approach)
                             return ThroughHold.AdjacentMerge;
                         if (current.x < 0 && previous.x < 0) continue;
-                        if (other.Phase != ApproachPhase.Inside ||
-                            other.Distance - other.Body * 0.5f <= Settings.MinGap + 1f)
-                            return ThroughHold.AdjacentMerge;
+                        if (!other.Committed) return ThroughHold.AdjacentMerge;
                     }
                     if (previous.x >= 0) shared = other.Exit;
                     reserved += other.Body + Settings.MinGap;
@@ -696,10 +713,16 @@ public partial struct VehicleTrafficSystem : ISystem
                 if (other.Approach == car.Approach)
                 {
                     if (other.ConnectorLane != car.ConnectorLane) return ThroughHold.PreviousTurn;
-                    if (other.Exit != car.Exit || graph.Crossover(car.Exit).x >= 0) return ThroughHold.FollowingMerge;
-                    // A second driver may round the same corner once the
-                    // leader is past the yield point. Keep a single waiting
-                    // space and never queue behind a staged vehicle in the box.
+                    if (car.Movement == 3)
+                    {
+                        int2 lead = graph.Crossover(other.Exit), follow = graph.Crossover(car.Exit);
+                        if ((lead.x >= 0 ? lead.x : other.Exit) != (follow.x >= 0 ? follow.x : car.Exit))
+                            return ThroughHold.FollowingMerge;
+                        if (lead.x >= 0) shared = other.Exit;
+                    }
+                    else if (other.Exit != car.Exit || graph.Crossover(car.Exit).x >= 0) return ThroughHold.FollowingMerge;
+                    // Keep one waiting space and let a second driver follow
+                    // when the first has passed the yield point.
                     if (other.Waiting || other.Phase != ApproachPhase.Inside ||
                         other.Distance < HoldDistance(car.Movement, graph.Lanes[car.ConnectorLane].Length, other.Body))
                         return ThroughHold.PreviousTurn;
@@ -937,10 +960,19 @@ public partial struct VehicleTrafficSystem : ISystem
                             bool merging = graph.Crossover(route[i + 1].LaneId).x >= 0;
                             foreach (var other in Crossings.GetValuesForKey(segment.RoadIndex))
                             {
-                                if (other.Phase != ApproachPhase.Inside || other.From != entry || other.To != exit ||
-                                    other.ConnectorLane == lane || offset + other.Distance <= 0f) continue;
+                                if (!other.Committed || other.From != entry || other.To != exit ||
+                                    other.ConnectorLane == lane) continue;
+                                float lead = other.Phase == ApproachPhase.Inside ? other.Distance :
+                                    -other.ToLine - 0.5f * other.Body;
+                                float ahead = offset + lead;
+                                if (ahead < 0f || ahead == 0f && other.TripId > trip.Id) continue;
                                 if (merging || graph.Crossover(other.Exit).x >= 0)
-                                    maxAdvance = math.min(maxAdvance, offset + other.Distance - other.Body * 0.5f - gap - 1f);
+                                {
+                                    // Keep the last 12 m for establishing the
+                                    // full bumper gap before the exit seam.
+                                    float follow = lead - other.Body * 0.5f - gap - 1f;
+                                    maxAdvance = math.min(maxAdvance, offset + math.max(segment.Length - 12f, follow));
+                                }
                             }
                         }
                         else if (turn != 2)
@@ -951,7 +983,13 @@ public partial struct VehicleTrafficSystem : ISystem
                             float allowed = cornerSpeed * cornerSpeed + 2f * brake * math.max(0f, offset);
                             if (allowed < target * target) target = math.sqrt(allowed);
                             if (granted && waiting)
+                            {
                                 maxAdvance = offset + HoldDistance(turn, segment.Length, 2f * half);
+                                // Approach an occupied crosswalk under gentle
+                                // braking, retaining the same hard yield point.
+                                if (turn == 3 && maxAdvance < 10f)
+                                    target = math.min(target, math.sqrt(3f * math.max(0f, maxAdvance)));
+                            }
                         }
                     }
                 }

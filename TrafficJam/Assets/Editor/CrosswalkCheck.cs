@@ -499,7 +499,7 @@ public sealed class CrosswalkCheck : IDisposable
                 Assert.AreEqual(3, car.Turn);
                 if (signal.GrantCount > 1) Assert.Greater(car.Progress + car.HalfLength, 0f);
             }
-            else if (signal.RightOnRedTripId != 0) Assert.AreEqual(2, car.Turn);
+            else if (signal.RightOnRedTripId != 0) Assert.IsTrue(car.Turn == 2 || car.Turn == 3);
             if (car.Connector < 0)
                 Assert.Fail($"Road {signal.RoadIndex} granted trip {id} without a matching vehicle movement.");
             if (car.Inside)
@@ -542,6 +542,23 @@ public sealed class CrosswalkCheck : IDisposable
     {
         ref var graph = ref roads.Value;
         if (PastConflict(a, b) || PastConflict(b, a)) return true;
+        if (a.Turn == 3 && b.Turn == 3)
+        {
+            if (a.From != b.From) return a.To != b.To && a.Exit != b.Exit;
+            return a.Connector == b.Connector && !(a.Staged && b.Staged) &&
+                math.abs(a.Progress - b.Progress) + Tolerance >= a.HalfLength + b.HalfLength + settings.MinGap;
+        }
+        if (a.Turn == 3 && b.Turn == 2 || b.Turn == 3 && a.Turn == 2)
+        {
+            var right = a.Turn == 3 ? a : b;
+            var straight = a.Turn == 2 ? a : b;
+            if (right.Approach == straight.Approach)
+                return straight.Progress - straight.HalfLength >= 12.5f - Tolerance;
+            if (right.To != straight.To) return true;
+            int inner = straight.Exit;
+            if (graph.IsPocket(inner) && graph.Sibling(inner) >= 0) inner = graph.Sibling(inner);
+            return graph.OtherLane(right.Exit) == inner && inner == right.Exit + 2;
+        }
         if (a.Turn == 2 && b.Turn == 2 && a.From == b.From)
         {
             // Independently check the bumper separation on every shared
@@ -554,7 +571,13 @@ public sealed class CrosswalkCheck : IDisposable
             {
                 int first = x >= 0 ? x : a.Exit, second = y >= 0 ? y : b.Exit;
                 if ((together ? first : graph.OtherLane(first)) != second) return false;
-                if (!together && a.Inside && b.Inside) ++staggered;
+                if (!together)
+                {
+                    // The through lanes run parallel for 30 m. Require
+                    // full longitudinal separation in the last 12 m.
+                    if (math.min(a.Progress, b.Progress) <= 18f + Tolerance) return true;
+                    if (a.Inside && b.Inside) ++staggered;
+                }
             }
             return math.abs(a.Progress - b.Progress) + Tolerance >= a.HalfLength + b.HalfLength + settings.MinGap;
         }

@@ -127,16 +127,16 @@ public class AdaptiveLaneChangeTests
         Assert.IsTrue(change.Active);
         Assert.AreEqual(inner, change.TargetLane);
 
-        var halfway = Move(5);
+        var halfway = Move(3.5f);
         Assert.AreEqual(1.2f, em.GetComponentData<VehicleMotionLimit>(follower).MaxAdvance, 0.001f);
-        VehiclePose.Sample(ref graph.Value, curb, 13, out var start, out var rotation);
-        VehiclePose.Sample(ref graph.Value, inner, 13, out var end, out _);
+        VehiclePose.Sample(ref graph.Value, curb, 11.5f, out var start, out var rotation);
+        VehiclePose.Sample(ref graph.Value, inner, 11.5f, out var end, out _);
         Assert.Less(math.distance(halfway.Position, (start + end) * 0.5f), 0.001f);
         Assert.Less(math.dot(math.forward(rotation), math.forward(halfway.Rotation)), 0.99f);
         Assert.AreEqual(halfway.Position, Move(0).Position);
         Assert.IsTrue(em.GetComponentData<VehicleLaneChange>(car).Active);
 
-        Move(5);
+        Move(3.5f);
         var state = em.GetComponentData<VehicleState>(car);
         Assert.AreEqual(inner, state.LaneId);
         Assert.AreEqual(1, state.RouteIndex);
@@ -166,6 +166,23 @@ public class AdaptiveLaneChangeTests
         Assert.IsTrue(em.GetComponentData<VehicleLaneChange>(car).Active);
     }
 
+    [TestCase(0f, true)]
+    [TestCase(5f, true)]
+    [TestCase(0f, false)]
+    public void CompactCarCanUseAShortClearGapEvenFromRest(float speed, bool turn)
+    {
+        if (!turn)
+        {
+            em.DestroyEntity(leader);
+            Add(2, 28, 0, curb, through, exit);
+        }
+        em.SetComponentData(car, new VehicleState { LaneId = curb, Distance = 14, Speed = speed });
+        plan.Update(world.Unmanaged);
+        Assert.IsTrue(em.GetComponentData<VehicleLaneChange>(car).Active);
+        Move(7);
+        Assert.AreEqual(inner, em.GetComponentData<VehicleState>(car).LaneId);
+    }
+
     [TestCase("closing behind")]
     [TestCase("closing ahead")]
     [TestCase("shared pocket")]
@@ -173,7 +190,7 @@ public class AdaptiveLaneChangeTests
     [TestCase("inbound follower")]
     [TestCase("grant")]
     [TestCase("too late")]
-    [TestCase("stopped")]
+    [TestCase("stopped with fast rear traffic")]
     [TestCase("not a turn")]
     [TestCase("destination before rejoin")]
     [TestCase("pickup")]
@@ -196,14 +213,15 @@ public class AdaptiveLaneChangeTests
                 em.SetComponentData(signal, new JunctionSignal { OccupantTripId = 3, SecondTripId = 1 });
                 break;
             case "too late":
-                em.SetComponentData(car, new VehicleState { LaneId = curb, Distance = 15, Speed = 8 });
+                em.SetComponentData(car, new VehicleState { LaneId = curb, Distance = 16, Speed = 8 });
                 break;
-            case "stopped":
+            case "stopped with fast rear traffic":
+                Add(3, 1, 8, inner);
                 em.SetComponentData(car, new VehicleState { LaneId = curb, Distance = 8 });
                 break;
             case "not a turn":
                 em.DestroyEntity(leader);
-                Add(2, 28, 0, curb, through, exit);
+                Add(2, 28, 8, curb, through, exit);
                 break;
             case "destination before rejoin":
                 em.DestroyEntity(car);

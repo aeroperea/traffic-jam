@@ -4,7 +4,7 @@ using Unity.Mathematics;
 
 public enum LightState : byte { Green, Yellow, Red }
 
-// One nibble per through lane. Report the decision made by the controller
+// One nibble per through or shared curb lane. Report the decision made by the controller
 // this tick, including reservations that aren't visible in the exit lane.
 public enum ThroughHold : byte
 {
@@ -37,7 +37,7 @@ public struct JunctionSignal : IComponentData
     public byte RequestedArms, OccupiedArms, VehicleArms;
     // Subsets of OccupiedArms. Only the pedestrian snapshot can clear a
     // particular lane. Missing data protects the entire crossing.
-    public byte InnerClear, CurbClear, CurbGap, InnerEntryClear, CurbEntryClear;
+    public byte InnerClear, CurbClear, CurbGap, InnerEntryClear, CurbEntryClear, CurbLongGap;
     uint throughHolds;
 
     public ThroughHold HoldFor(RoadDirection from, bool inner) =>

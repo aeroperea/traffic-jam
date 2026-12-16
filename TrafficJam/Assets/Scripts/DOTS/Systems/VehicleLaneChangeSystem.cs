@@ -13,7 +13,10 @@ public struct VehicleLaneChange : IComponentData
     public float Remaining;
     public bool Active => Remaining > 0f;
     public const float Duration = 1.5f;
+    // No extra per-car state. The same fixed vehicle dimensions are
+    // available when reserving the gap and when sampling the steering arc.
     public const float PassDistance = 10f;
+    public static float SweepDistance(float length) => length <= 5.2f ? 7f : PassDistance;
 }
 
 static class LaneChangePath
@@ -311,7 +314,7 @@ public partial struct VehicleLaneChangeSystem : ISystem
             in VehicleLaneChange change, in DynamicBuffer<RouteLane> route)
         {
             if (trip.Status != TripStatus.Driving || trip.ViaLoop != 0 || change.Active || !(size.Width > 0f) ||
-                car.RedStopTime > 0f || car.Speed < 1f || Grants.Contains(trip.Id)) return;
+                car.RedStopTime > 0f || Grants.Contains(trip.Id)) return;
             ref var graph = ref Graph.Value;
             if ((uint)car.LaneId >= (uint)graph.Lanes.Length || (uint)car.RouteIndex >= (uint)route.Length ||
                 route[car.RouteIndex].LaneId != car.LaneId) return;
@@ -327,7 +330,7 @@ public partial struct VehicleLaneChangeSystem : ISystem
                 if (change.TargetLane >= 0) TryPass(ref graph, trip.Id, car, size, route, margin, reach);
                 return;
             }
-            if (lane.Length - car.Distance < margin + math.max(reach, car.Speed * VehicleLaneChange.Duration)) return;
+            if (car.Speed < 1f || lane.Length - car.Distance < margin + math.max(reach, car.Speed * VehicleLaneChange.Duration)) return;
 
             for (int i = LaneChangePath.First(ref graph, car.LaneId); i < graph.LaneChanges.Length; i++)
             {
@@ -362,17 +365,21 @@ public partial struct VehicleLaneChangeSystem : ISystem
             var lane = graph.Lanes[source];
             // Fit the entire sweep even if every leader brakes this tick.
             // The end mark must be reachable before the traffic seam cap.
-            const float required = VehicleLaneChange.PassDistance + 0.25f;
+            float required = VehicleLaneChange.SweepDistance(size.Length) + 0.25f;
             if (lane.Length - car.Distance < margin + reach + required ||
                 LaneChangePath.Turn(ref graph, route[car.RouteIndex + 1].LaneId) != 2) return;
 
             int pocket = graph.Sibling(target);
             float nearest = float.PositiveInfinity;
-            float horizon = math.max(VehicleLaneChange.Duration, VehicleLaneChange.PassDistance / car.Speed);
+            float targetLead = float.PositiveInfinity;
+            // Include the time to pull out from rest without dividing by a
+            // stopped car's speed. Check fast rear traffic across the seam.
+            float horizon = math.max(VehicleLaneChange.Duration, 2f * required /
+                (car.Speed + math.sqrt(car.Speed * car.Speed + 2f * math.max(0.1f, Settings.Acceleration) * required)));
             bool blocked = false;
             foreach (var other in Positions.GetValuesForKey(lane.RoadIndex))
             {
-                if (other.Changing) return;
+                if (other.Changing && graph.Lanes[other.Lane].DirectionKey == lane.DirectionKey) return;
                 float lead = other.Distance - car.Distance;
                 float gap = math.abs(lead) - margin - other.HalfLength;
                 if (other.Lane == source && lead > 0f && lead < nearest)
@@ -380,14 +387,17 @@ public partial struct VehicleLaneChangeSystem : ISystem
                     if (gap < required) return;
                     nearest = lead;
                     float closing = car.Speed - other.Speed;
-                    blocked = other.TurningRight && closing > 0.5f && gap <= 3f * closing;
+                    blocked = other.Speed < 1f || (other.TurningRight &&
+                        (other.Speed < 3f || closing > 0.5f && gap <= 3f * closing));
                 }
                 if (other.Lane != target && other.Lane != pocket) continue;
+                if (lead >= 0f && other.Speed < 3f) targetLead = math.min(targetLead, lead);
                 float approach = lead >= 0f ? car.Speed - other.Speed : other.Speed - car.Speed;
                 float clearance = lead >= 0f ? required : 0f;
                 if (gap < math.max(clearance, approach * horizon)) return;
             }
-            if (!blocked || HasPickup(target) || (pocket >= 0 && HasPickup(pocket)) ||
+            if (!blocked || targetLead < nearest + Settings.MinGap ||
+                HasPickup(target) || (pocket >= 0 && HasPickup(pocket)) ||
                 !LaneChangePath.Match(ref graph, route, car.RouteIndex, target)) return;
             Proposals.Add(lane.RoadIndex, new Proposal { Trip = trip, Target = target });
         }
@@ -408,7 +418,7 @@ public partial struct VehicleLaneChangeSystem : ISystem
         [ReadOnly] public BlobAssetReference<RoadGraph> Graph;
         [ReadOnly] public NativeParallelMultiHashMap<int, Proposal> Proposals;
 
-        void Execute(in VehicleTrip trip, in VehicleState car, ref VehicleLaneChange change)
+        void Execute(in VehicleTrip trip, in VehicleState car, in VehicleSize size, ref VehicleLaneChange change)
         {
             if (change.Active || (uint)car.LaneId >= (uint)Graph.Value.Lanes.Length) return;
             // At most one sweep per tile, deterministic even for competing merges.
@@ -422,7 +432,7 @@ public partial struct VehicleLaneChangeSystem : ISystem
             if (target >= 0) change = new VehicleLaneChange
             {
                 TargetLane = target,
-                Remaining = Graph.Value.FiveLane ? car.Distance + VehicleLaneChange.PassDistance : VehicleLaneChange.Duration
+                Remaining = Graph.Value.FiveLane ? car.Distance + VehicleLaneChange.SweepDistance(size.Length) : VehicleLaneChange.Duration
             };
         }
     }
@@ -474,7 +484,7 @@ public partial struct VehicleLaneChangePoseSystem : ISystem
             if (graph.FiveLane)
             {
                 float remaining = change.Remaining - car.Distance;
-                t = math.saturate(1f - remaining / VehicleLaneChange.PassDistance);
+                t = math.saturate(1f - remaining / VehicleLaneChange.SweepDistance(size.Length));
                 if (remaining <= 0f) change.Remaining = 0f;
             }
             else
@@ -491,7 +501,7 @@ public partial struct VehicleLaneChangePoseSystem : ISystem
                 float3 lateral = end - start;
                 float width = math.length(lateral);
                 float room = 1.45f - 0.5f * size.Width + math.min(blend, 1f - blend) * width;
-                float slope = math.min(6f * t * (1f - t) / VehicleLaneChange.PassDistance,
+                float slope = math.min(6f * t * (1f - t) / VehicleLaneChange.SweepDistance(size.Length),
                     math.max(0f, 2f * room) / math.max(0.01f, size.Length * width));
                 pose.Rotation = quaternion.LookRotationSafe(math.forward(pose.Rotation) + lateral * slope, math.up());
             }

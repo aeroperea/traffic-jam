@@ -276,6 +276,9 @@ public class RoadNetworkTests
         int passes = 0, greenThrough = 0, stoppedOnGreen = 0;
         var holds = new int[16];
         var atLine = new int[16];
+        var rightHolds = new int[16];
+        int greenRights = 0, stoppedRights = 0, queuedRights = 0, startingRights = 0;
+        int insideRights = 0, stoppedInside = 0, waitingForWalk = 0;
         var heads = new Dictionary<int, float>();
         var stalledLaps = new List<string>();
         int queued = 0, admitted = 0, sweepBusy = 0, sweepEmpty = 0, exitBusy = 0, junctionBusy = 0, empty = 0;
@@ -379,6 +382,15 @@ public class RoadNetworkTests
                         {
                             int approach = route[state.RouteIndex - 1].LaneId;
                             Assert.IsTrue(DirectionByteCodec.TryUnpack(lane.DirectionKey, out var to, out var from));
+                            if (byRoad[lane.RoadIndex].Allows(from) && ((int)to - (int)from + 4) % 4 == 3)
+                            {
+                                ++insideRights;
+                                if (state.Speed <= 0.25f)
+                                {
+                                    ++stoppedInside;
+                                    if (byRoad[lane.RoadIndex].IsWaitingTurn(trip.Id)) ++waitingForWalk;
+                                }
+                            }
                             if (((int)to - (int)from + 4) % 4 == 2)
                             {
                                 var street = graph.Value.Roads[graph.Value.Lanes[approach].RoadIndex];
@@ -410,6 +422,23 @@ public class RoadNetworkTests
                             if (byRoad.TryGetValue(next.RoadIndex, out var signal))
                             {
                                 Assert.IsTrue(DirectionByteCodec.TryUnpack(next.DirectionKey, out var to, out var from));
+                                if (signal.Allows(from) && ((int)to - (int)from + 4) % 4 == 3)
+                                {
+                                    ++greenRights;
+                                    if (state.Speed <= 0.25f)
+                                    {
+                                        ++stoppedRights;
+                                        if (heads[state.LaneId] > state.Distance) ++queuedRights;
+                                        else if (signal.HasGrant(trip.Id)) ++startingRights;
+                                        else
+                                        {
+                                            var hold = signal.HoldFor(from, false);
+                                            if (signal.Remaining <= 0) hold = ThroughHold.Clearance;
+                                            else if (signal.GrantCount == JunctionSignal.MaxGrants) hold = ThroughHold.Capacity;
+                                            ++rightHolds[(int)hold];
+                                        }
+                                    }
+                                }
                                 if (signal.Allows(from) && ((int)from + 2) % 4 == (int)to)
                                 {
                                     ++greenThrough;
@@ -517,6 +546,12 @@ public class RoadNetworkTests
         for (int i = 0; i < holds.Length; ++i)
             if (holds[i] > 0) causes.Add($"{(ThroughHold)i} {holds[i]}/{atLine[i]}");
         Debug.Log("CITY HOLDS (head / at line) " + string.Join(", ", causes));
+        causes.Clear();
+        for (int i = 0; i < rightHolds.Length; ++i)
+            if (rightHolds[i] > 0) causes.Add($"{(ThroughHold)i} {rightHolds[i]}");
+        Debug.Log($"CITY RIGHTS {stoppedRights}/{greenRights} stopped on green within 15 m, " +
+            $"{queuedRights} behind a leader, {startingRights} granted. Denials {string.Join(", ", causes)}. " +
+            $"Inside {stoppedInside}/{insideRights} stopped, {waitingForWalk} yielding to walkers.");
         Assert.Zero(atLine[(int)ThroughHold.None], "A stopped lead through car was denied green without a reason.");
         Debug.Log($"CITY WAITS {queued} behind a leader, {admitted} already granted. " +
             $"Queue heads awaiting a crossover with occupied/empty lanes {sweepBusy}/{sweepEmpty}, " +

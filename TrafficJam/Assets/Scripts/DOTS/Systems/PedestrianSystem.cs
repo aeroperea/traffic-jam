@@ -71,14 +71,14 @@ public partial struct PedestrianRequestSystem : ISystem
             if (arm == 0 || arm > 8 || (arm & (arm - 1)) != 0 || segment.Length < 23f || segment.Length > 26.5f ||
                 !(walker.Distance >= 0f && walker.Distance <= segment.Length))
             {
-                Snapshot.Add(segment.RoadIndex, flags | arm * 0x1111100);
+                Snapshot.Add(segment.RoadIndex, flags | unchecked(arm * 0x11111100));
                 return;
             }
             float2 delta = segment.End.xz - segment.Start.xz;
             float direction = arm == 1 ? delta.x : arm == 2 ? -delta.y : arm == 4 ? -delta.x : delta.y;
             if (!(math.abs(math.abs(direction) - segment.Length) < 0.1f))
             {
-                Snapshot.Add(segment.RoadIndex, flags | arm * 0x1111100);
+                Snapshot.Add(segment.RoadIndex, flags | unchecked(arm * 0x11111100));
                 return;
             }
             bool outward = direction > 0f;
@@ -93,6 +93,8 @@ public partial struct PedestrianRequestSystem : ISystem
                 flags |= arm << 12;
                 if (!outward || !(walker.Speed > 0f) || across + walker.Speed * 3.5f >= 4f)
                     flags |= arm << 16;
+                if (!outward || !(walker.Speed > 0f) || across + walker.Speed * 4.5f >= 4f)
+                    flags |= arm << 28;
             }
             // The incoming lanes are at -3.25 and -6.5 m. Clear a lane
             // only AFTER the last walker has passed its centre by 2 m
@@ -119,6 +121,7 @@ public partial struct PedestrianRequestSystem : ISystem
             signal.CurbGap = (byte)(signal.OccupiedArms & ~(masks >> 16));
             signal.InnerEntryClear = (byte)(signal.OccupiedArms & ~(masks >> 20));
             signal.CurbEntryClear = (byte)(signal.OccupiedArms & ~(masks >> 24));
+            signal.CurbLongGap = (byte)(signal.OccupiedArms & ~(masks >> 28));
         }
     }
 }
