@@ -318,7 +318,10 @@ public partial struct VehicleSpawnSystem : ISystem
                     door = access[visitor.Journey.To].Door;
                 }
                 Entity bay = Entity.Null;
-                if (local && CurbParking.ScaleFor(prefab) > 0f)
+                // Reserve some distributed departures for trips continuing out
+                // of town. Otherwise most drivers turn into last-mile walkers.
+                bool localTrip = !Planned || opening || id % 3 != 0;
+                if (local && localTrip && CurbParking.ScaleFor(prefab) > 0f)
                     bay = ReserveNearby(ref graph, parking, slot.Lane, id, door, ref destination);
                 Spawn(ref graph, prefab, scale, distance, new VehicleTrip
                 {

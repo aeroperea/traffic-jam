@@ -11,9 +11,11 @@ public struct CityPopulation : IComponentData
 {
     public int Residents, Target, WalkStarts, DriveStarts, Current;
     public float MaxWalkDistance;
-    // Leave space for the last-mile walks and visits of people who have parked.
-    public int Default => Residents + WalkStarts + DriveStarts + DriveStarts / 2;
-    public int Maximum => math.max(1024, Default);
+    // Share the remaining visitor slots between arrivals on foot and people
+    // who have parked. The opening mix reserves three quarters for drivers.
+    int DefaultOnFoot => DriveStarts > 0 ? DriveStarts / 3 : WalkStarts;
+    public int Default => Residents + DriveStarts + DefaultOnFoot;
+    public int Maximum => math.max(2048, Default);
     public int Visitors => math.clamp(Target, Residents, Maximum) - Residents;
     public int Drivers => math.min(DriveStarts, (Visitors * DriveStarts + (Default - Residents) / 2) /
         math.max(1, Default - Residents));

@@ -134,9 +134,29 @@ public class RoadNetworkTests
             Assert.AreEqual(0, legacy.CalculateEntityCount(), "Network roads should not duplicate the node buffers.");
             yield return CheckFleet(em, networks.GetSingletonEntity());
             yield return CheckView();
-            yield return CheckPopulation(em, networks.GetSingletonEntity());
             yield return CityRushCheck.Run(em, networks.GetSingletonEntity());
         }
+    }
+
+    [UnityTest]
+    public IEnumerator CityPopulationSliderFillsAndDrainsTheRaisedCap()
+    {
+        yield return new EnterPlayMode();
+        yield return EditorSceneManager.LoadSceneAsyncInPlayMode(City, new LoadSceneParameters(LoadSceneMode.Single));
+        var em = World.DefaultGameObjectInjectionWorld.EntityManager;
+        using var populations = em.CreateEntityQuery(ComponentType.ReadOnly<CityPopulation>());
+        double timeout = EditorApplication.timeSinceStartup + 90;
+        while (populations.IsEmptyIgnoreFilter && EditorApplication.timeSinceStartup < timeout)
+            yield return null;
+        Assert.AreEqual(1, populations.CalculateEntityCount());
+        var row = GameObject.Find("TrafficHUD").transform.Find("SafeArea/Toolbar/Population");
+        var slider = row.Find("PopulationSlider").GetComponent<UnityEngine.UI.Slider>();
+        while ((!row.gameObject.activeInHierarchy || slider.maxValue < 2048) &&
+            EditorApplication.timeSinceStartup < timeout)
+            yield return null;
+        Assert.IsTrue(row.gameObject.activeInHierarchy, "The HUD never enabled the population controls.");
+        CaptureView(Camera.main, "TrafficPopulation");
+        yield return CheckPopulation(em, populations.GetSingletonEntity());
     }
 
     static IEnumerator CheckPopulation(EntityManager em, Entity owner)
@@ -146,6 +166,7 @@ public class RoadNetworkTests
         var reset = row.Find("ResetPopulation").GetComponent<UnityEngine.UI.Button>();
         var city = em.GetComponentData<CityPopulation>(owner);
         Assert.AreEqual(city.Default, city.Target);
+        Assert.AreEqual(2048, city.Maximum);
         using var guests = em.CreateEntityQuery(ComponentType.ReadOnly<CityVisitor>());
         int before = guests.CalculateEntityCount();
         float oldStep = Time.captureDeltaTime;
@@ -155,7 +176,7 @@ public class RoadNetworkTests
             Set(1f);
             Assert.AreEqual(city.Maximum, em.GetComponentData<CityPopulation>(owner).Target);
             int peak = 0;
-            for (int i = 0; i < 240; ++i)
+            for (int i = 0; i < 480; ++i)
             {
                 yield return null;
                 int live = guests.CalculateEntityCount() + city.Residents;
@@ -182,8 +203,10 @@ public class RoadNetworkTests
             Canvas.ForceUpdateCanvases();
             var rail = (RectTransform)slider.handleRect.parent;
             var p = new Vector3(Mathf.Lerp(rail.rect.xMin, rail.rect.xMax, fraction), rail.rect.center.y);
-            var pointer = PointAt(slider.gameObject, rail.TransformPoint(p));
+            var pointer = PointAt(slider.gameObject, rail.TransformPoint(rail.rect.center));
             Assert.IsTrue(ExecuteEvents.Execute(slider.gameObject, pointer, ExecuteEvents.pointerDownHandler));
+            pointer.position = rail.TransformPoint(p);
+            Assert.IsTrue(ExecuteEvents.Execute(slider.gameObject, pointer, ExecuteEvents.dragHandler));
             ExecuteEvents.Execute(slider.gameObject, pointer, ExecuteEvents.pointerUpHandler);
         }
     }
@@ -398,6 +421,7 @@ public class RoadNetworkTests
         }
 
         using var cars = em.CreateEntityQuery(ComponentType.ReadOnly<Car>(), ComponentType.ReadOnly<VehicleTrip>());
+        using var walkers = em.CreateEntityQuery(ComponentType.ReadOnly<PedestrianState>());
         using var pedestrians = new CrosswalkCheck(em);
         using var residents = new ResidentTripCheck(em, network);
         using var guests = em.CreateEntityQuery(typeof(CityVisitor));
@@ -440,6 +464,8 @@ public class RoadNetworkTests
         int peak = 0, maxJunctions = 0, previousExits = 0;
         int minFleet = int.MaxValue, movingSamples = 0, movingPeak = 0;
         int inView = 0, movingInView = 0, samples = 0;
+        const int warmupFrames = 480, mixFrames = 2400, fleetFrames = mixFrames + 480;
+        int carSamples = 0, walkerSamples = 0, mixSamples = 0, laps = 0;
         var camera = Camera.main;
         Assert.IsTrue(camera && camera.orthographic && camera.GetComponent<TrafficViewControls>());
         Assert.AreEqual(70.5f, camera.orthographicSize, 0.01f);
@@ -447,9 +473,16 @@ public class RoadNetworkTests
         try
         {
             Time.captureDeltaTime = 0.125f;
-            for (int frame = 0; frame < 2400; ++frame)
+            for (int frame = 0; frame < fleetFrames; ++frame)
             {
                 yield return null;
+                if (frame >= mixFrames && frame % 8 == 0)
+                {
+                    // Allow another simulated minute for the second lap in denser traffic.
+                    laps = 0;
+                    foreach (var car in loopExits) if (!em.Exists(car)) ++laps;
+                    if (laps >= 2) break;
+                }
                 byRoad.Clear();
                 active.Clear();
                 queue.Clear();
@@ -463,6 +496,12 @@ public class RoadNetworkTests
                     independent |= signal.Phase != firstPhase;
                 }
                 using var vehicles = cars.ToEntityArray(Allocator.Temp);
+                if (frame >= warmupFrames && frame < mixFrames)
+                {
+                    carSamples += vehicles.Length;
+                    walkerSamples += walkers.CalculateEntityCount();
+                    ++mixSamples;
+                }
                 peak = math.max(peak, vehicles.Length);
                 if (frame >= 16) minFleet = math.min(minFleet, vehicles.Length);
                 int moving = 0, visible = 0;
@@ -693,7 +732,7 @@ public class RoadNetworkTests
                     }
                     if (trip.ViaLoop != 0)
                     {
-                        if (frame == 2399 && state.Speed <= 0.25f && stalledLaps.Count < 4 && state.RouteIndex + 2 < route.Length)
+                        if (frame == fleetFrames - 1 && state.Speed <= 0.25f && stalledLaps.Count < 4 && state.RouteIndex + 2 < route.Length)
                         {
                             int exit = route[state.RouteIndex + 2].LaneId;
                             stalledLaps.Add($"trip {trip.Id} lane {state.LaneId} at {state.Distance:F1} m, " +
@@ -752,7 +791,8 @@ public class RoadNetworkTests
         Assert.Greater(finishedDrives.Count, 0);
         Assert.Greater(throughTrips.Count, 0);
 
-        int finished = 0, laps = 0;
+        int finished = 0;
+        laps = 0;
         foreach (var car in exits) if (!em.Exists(car)) ++finished;
         foreach (var car in loopExits) if (!em.Exists(car)) ++laps;
         uint spawned = em.GetComponentData<TrafficDemand>(network).LastId;
@@ -788,6 +828,8 @@ public class RoadNetworkTests
         Assert.AreEqual(4, mesh.subMeshCount);
         Assert.Greater(mesh.GetIndexCount(3), 0u, "The new curbs should replace the raised straight tiles.");
         Assert.GreaterOrEqual(minFleet, 75, "The city should stay populated after the opening wave.");
+        Debug.Log($"CITY MIX {carSamples / (float)mixSamples:F1} active cars and {walkerSamples / (float)mixSamples:F1} walkers on average from minute one to five.");
+        Assert.Greater(carSamples, walkerSamples, "The default population should put more cars than pedestrians in motion.");
         Assert.Greater(movingSamples, 2400 * 10, "The streets must keep moving.");
         Debug.Log($"CITY MAP after minute one, {inView / (float)samples:F1} in view and {movingInView / (float)samples:F1} moving on average.");
         Assert.Greater(inView, samples * 8);
