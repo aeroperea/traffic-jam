@@ -75,8 +75,9 @@ public partial struct VehicleProgressSystem : ISystem
     public void OnCreate(ref SystemState state)
     {
         state.RequireForUpdate<RoadNetwork>();
-        cars = SystemAPI.QueryBuilder().WithAll<RouteLane, VehicleMotionLimit>()
-            .WithAllRW<VehicleState, VehicleTrip>().WithAllRW<LocalTransform, VehicleMotion>().Build();
+        cars = SystemAPI.QueryBuilder().WithAll<RouteLane>()
+            .WithAllRW<VehicleState, VehicleTrip>().WithAllRW<LocalTransform, VehicleMotion>()
+            .WithAllRW<VehicleMotionLimit>().Build();
         state.RequireForUpdate(cars);
     }
 
@@ -99,11 +100,13 @@ public partial struct VehicleProgressSystem : ISystem
         public float Delta;
 
         void Execute(ref VehicleState vehicle, ref VehicleTrip trip, ref LocalTransform transform,
-            in DynamicBuffer<RouteLane> route, in VehicleMotionLimit limit, ref VehicleMotion motion)
+            in DynamicBuffer<RouteLane> route, ref VehicleMotionLimit limit, ref VehicleMotion motion)
         {
             var proposal = motion;
             motion = default; // Never replay stale motion if the provider is disabled.
             if (trip.Status != TripStatus.Driving) return;
+            limit.Decision.Proposal = proposal;
+            limit.Decision.HasProposal = true;
             if (!Graph.IsCreated)
             {
                 trip.Status = TripStatus.Unreachable;

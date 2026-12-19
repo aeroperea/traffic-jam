@@ -56,6 +56,7 @@ public sealed partial class TrafficViewControls : MonoBehaviour
 
     void OnDisable()
     {
+        CancelDecisionCapture();
         ReleasePopulation();
         nextPopulationRead = 0;
         ResetControls();
@@ -175,6 +176,7 @@ public sealed partial class TrafficViewControls : MonoBehaviour
             ShowSpeed(Time.timeScale);
         }
         if (!Application.isFocused) return;
+        if (Input.GetKeyDown(KeyCode.F8)) CaptureTrafficDecisions();
         if (!looking && Input.GetKeyDown(KeyCode.Escape)) CloseInspector();
         if (!looking && Input.GetMouseButtonDown(0) && !Input.GetMouseButton(1) &&
             !(EventSystem.current && EventSystem.current.IsPointerOverGameObject()))

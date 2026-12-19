@@ -58,6 +58,37 @@ public struct VehicleMotionLimit : IComponentData
     public float TargetSpeed, MaxAdvance;
     // Zero uses the provider's normal acceleration. Speed and clearance caps still apply.
     public float AccelerationOverride;
+    public VehicleDecision Decision;
+}
+
+public enum VehicleRestriction : byte
+{
+    None, NoRoadGraph, InvalidRoute, LaneChangeSeam, InvalidLaneChangeTarget,
+    Leader, JunctionEntry, TurningYield, JunctionMerge
+}
+
+// Recorded by the same fixed-step jobs that choose and apply the movement limit.
+public struct VehicleDecision
+{
+    public double SimulationTime;
+    public VehicleState Input;
+    public VehicleMotion Proposal;
+    public bool Evaluated, HasProposal;
+    public VehicleRestriction Restriction;
+    public int RestrictionLane, ApproachLane, BlockerEntityIndex;
+    public uint BlockerTripId;
+    public float RawClearance, LeaderSpeed, Braking, UnconstrainedTargetSpeed;
+
+    public void Restrict(VehicleRestriction reason, int lane, float clearance, int blocker = -1, uint trip = 0,
+        int approach = -1)
+    {
+        Restriction = reason;
+        RestrictionLane = lane;
+        ApproachLane = approach;
+        RawClearance = clearance;
+        BlockerEntityIndex = blocker;
+        BlockerTripId = trip;
+    }
 }
 
 // One proposal per fixed tick. The progress system owns route state and the transform.
@@ -66,6 +97,7 @@ public struct VehicleMotion : IComponentData
     public float Advance, Speed;
 }
 
+[System.Serializable]
 public struct TrafficSettings : IComponentData
 {
     public int MaxVehicles;

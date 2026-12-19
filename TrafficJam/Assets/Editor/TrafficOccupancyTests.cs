@@ -49,8 +49,15 @@ public class TrafficOccupancyTests
         var last = Car(4, 12, 8, 1);
         Car(5, 4, 32, distantLane); // An unrelated lane cannot constrain either follower.
         traffic.Update(world.Unmanaged);
-        Assert.AreEqual(3.5f, em.GetComponentData<VehicleMotionLimit>(near).MaxAdvance);
-        Assert.AreEqual(3.5f, em.GetComponentData<VehicleMotionLimit>(seam).MaxAdvance);
+        var nearLimit = em.GetComponentData<VehicleMotionLimit>(near);
+        Assert.AreEqual(3.5f, nearLimit.MaxAdvance);
+        Assert.AreEqual(VehicleRestriction.Leader, nearLimit.Decision.Restriction);
+        Assert.AreEqual(truck.Index, nearLimit.Decision.BlockerEntityIndex);
+        var seamLimit = em.GetComponentData<VehicleMotionLimit>(seam);
+        Assert.AreEqual(3.5f, seamLimit.MaxAdvance);
+        Assert.AreEqual(VehicleRestriction.Leader, seamLimit.Decision.Restriction);
+        Assert.AreEqual(last.Index, seamLimit.Decision.BlockerEntityIndex);
+        Assert.AreEqual(1, seamLimit.Decision.RestrictionLane);
         Assert.AreEqual(259.5f, em.GetComponentData<VehicleMotionLimit>(truck).MaxAdvance);
         Assert.AreEqual(10f, em.GetComponentData<VehicleMotionLimit>(truck).TargetSpeed, 0.001f);
         Assert.IsTrue(float.IsPositiveInfinity(em.GetComponentData<VehicleMotionLimit>(last).MaxAdvance));

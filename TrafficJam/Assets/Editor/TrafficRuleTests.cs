@@ -71,7 +71,11 @@ public class TrafficRuleTests
             Assert.AreEqual(phase, signal.Phase);
             Assert.AreEqual(truck, signal.HasGrant(1));
             Assert.IsFalse(signal.HasGrant(2));
-            Assert.AreEqual(0, em.GetComponentData<VehicleMotionLimit>(waiting).MaxAdvance);
+            var limit = em.GetComponentData<VehicleMotionLimit>(waiting);
+            Assert.AreEqual(0, limit.MaxAdvance);
+            Assert.AreEqual(VehicleRestriction.JunctionEntry, limit.Decision.Restriction);
+            Assert.AreEqual(4, limit.Decision.ApproachLane);
+            Assert.AreEqual(5, limit.Decision.RestrictionLane);
         }
         if (truck)
             em.SetComponentData(clearing, new VehicleState { LaneId = 2, RouteIndex = 2, Distance = 7.6f });

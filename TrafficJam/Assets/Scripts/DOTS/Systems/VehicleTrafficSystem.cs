@@ -46,6 +46,7 @@ public partial struct VehicleTrafficSystem : ISystem
     struct Occupant
     {
         public uint TripId;
+        public int EntityIndex;
         public float Distance, HalfLength, Speed;
     }
 
@@ -156,7 +157,8 @@ public partial struct VehicleTrafficSystem : ISystem
         {
             // A network component can survive its blob during a live rebake.
             if (capacity != 0)
-                state.Dependency = new ClearLimitsJob().ScheduleParallel(state.Dependency);
+                state.Dependency = new ClearLimitsJob { SimulationTime = SystemAPI.Time.ElapsedTime }
+                    .ScheduleParallel(state.Dependency);
             if (signalCount > 0)
                 state.Dependency = new EmptySignalsJob { Settings = settings, DeltaTime = dt }
                     .ScheduleParallel(state.Dependency);
@@ -211,7 +213,7 @@ public partial struct VehicleTrafficSystem : ISystem
         {
             Graph = graph, Settings = settings, DeltaTime = dt, Lanes = lanes, Bins = bins, Decisions = decisions,
             Crossings = crossings,
-            Changes = changes, ParallelLanes = parallelLanes
+            Changes = changes, ParallelLanes = parallelLanes, SimulationTime = SystemAPI.Time.ElapsedTime
         };
         state.Dependency = small ? limits.Schedule(snapshot) : limits.ScheduleParallel(snapshot);
     }
@@ -219,10 +221,16 @@ public partial struct VehicleTrafficSystem : ISystem
     [BurstCompile, WithAll(typeof(VehicleTrip), typeof(VehicleSize), typeof(RouteLane))]
     partial struct ClearLimitsJob : IJobEntity
     {
+        public double SimulationTime;
+
         void Execute(ref VehicleState car, ref VehicleMotionLimit limit)
         {
-            car.RedStopTime = 0f;
             limit = default;
+            limit.Decision.Evaluated = true;
+            limit.Decision.SimulationTime = SimulationTime;
+            limit.Decision.Input = car;
+            limit.Decision.Restrict(VehicleRestriction.NoRoadGraph, car.LaneId, 0f);
+            car.RedStopTime = 0f;
         }
     }
 
@@ -280,7 +288,7 @@ public partial struct VehicleTrafficSystem : ISystem
             bool changing = ParallelLanes && Changes.TryGetComponent(entity, out change) && change.Active;
             var occupant = new Occupant
             {
-                TripId = trip.Id, Distance = car.Distance, HalfLength = half,
+                TripId = trip.Id, EntityIndex = entity.Index, Distance = car.Distance, HalfLength = half,
                 // A negative speed marks a reservation that cannot promise
                 // discharge. Following still uses its actual speed magnitude.
                 Speed = changing || car.RouteIndex + 1 >= route.Length ? -car.Speed : car.Speed
@@ -308,6 +316,7 @@ public partial struct VehicleTrafficSystem : ISystem
                     var rear = new Occupant
                     {
                         TripId = trip.Id,
+                        EntityIndex = entity.Index,
                         Distance = math.max(0f, progress - half - 1f)
                     };
                     Lanes.Add(Bins.Key(crossing.x, 0), rear);
@@ -1083,16 +1092,25 @@ public partial struct VehicleTrafficSystem : ISystem
         public bool ParallelLanes;
         public TrafficSettings Settings;
         public float DeltaTime;
+        public double SimulationTime;
 
         void Execute(Entity entity, in VehicleTrip trip, ref VehicleState car, in VehicleSize size, in DynamicBuffer<RouteLane> route,
             ref VehicleMotionLimit limit)
         {
             limit = default;
+            ref var trace = ref limit.Decision;
+            trace.Evaluated = true;
+            trace.SimulationTime = SimulationTime;
+            trace.Input = car;
             float stopped = car.RedStopTime;
             car.RedStopTime = 0f;
             if (trip.Status != TripStatus.Driving) return;
             ref var graph = ref Graph.Value;
-            if (!CurrentLaneValid(ref graph, car, route)) return;
+            if (!CurrentLaneValid(ref graph, car, route))
+            {
+                trace.Restrict(VehicleRestriction.InvalidRoute, car.LaneId, 0f);
+                return;
+            }
             ref var current = ref graph.Lanes[car.LaneId];
             ushort speedLimit = current.SpeedLimitKph != 0 ? current.SpeedLimitKph :
                 graph.Roads[current.RoadIndex].SpeedLimitKph;
@@ -1112,9 +1130,14 @@ public partial struct VehicleTrafficSystem : ISystem
                 // No longitudinal seam until the lateral sweep is complete.
                 float reach = graph.FiveLane ? math.min(Settings.VehicleLength, RoadGraph.CityMaxLength) : Settings.VehicleLength;
                 maxAdvance = current.Length - car.Distance - gap - reach * 0.5f;
-                if ((uint)change.TargetLane >= (uint)graph.Lanes.Length) return;
+                if ((uint)change.TargetLane >= (uint)graph.Lanes.Length)
+                {
+                    trace.Restrict(VehicleRestriction.InvalidLaneChangeTarget, change.TargetLane, 0f);
+                    return;
+                }
+                trace.Restrict(VehicleRestriction.LaneChangeSeam, car.LaneId, maxAdvance);
                 maxAdvance = LeaderLimit(change.TargetLane, graph.Lanes[change.TargetLane].Length,
-                    offset, gap, trip.Id, car.Distance, maxAdvance, ref leaderSpeed);
+                    offset, gap, trip.Id, car.Distance, maxAdvance, ref leaderSpeed, ref trace);
             }
             for (int i = car.RouteIndex; i < route.Length && offset <= horizon; ++i)
             {
@@ -1140,6 +1163,7 @@ public partial struct VehicleTrafficSystem : ISystem
                     if (i > car.RouteIndex && (trip.Id == 0 || !granted))
                     {
                         maxAdvance = offset - half - decision.Overhang(route[i - 1].LaneId);
+                        trace.Restrict(VehicleRestriction.JunctionEntry, lane, maxAdvance, approach: route[i - 1].LaneId);
                         // Let a short-lived conflict clear while rolling up
                         // to a green. Keep the stop line as the hard limit.
                         if (decision.GreenArms != 0 &&
@@ -1169,7 +1193,10 @@ public partial struct VehicleTrafficSystem : ISystem
                                     // Keep the last 12 m for establishing the
                                     // full bumper gap before the exit seam.
                                     float follow = lead - other.Body * 0.5f - gap - 1f;
-                                    maxAdvance = math.min(maxAdvance, offset + math.max(segment.Length - 12f, follow));
+                                    float room = offset + math.max(segment.Length - 12f, follow);
+                                    if (room < maxAdvance)
+                                        trace.Restrict(VehicleRestriction.JunctionMerge, lane, room, other.VehicleIndex, other.TripId);
+                                    maxAdvance = math.min(maxAdvance, room);
                                 }
                             }
                         }
@@ -1183,6 +1210,7 @@ public partial struct VehicleTrafficSystem : ISystem
                             if (granted && waiting)
                             {
                                 maxAdvance = offset + HoldDistance(turn, segment.Length, 2f * half);
+                                trace.Restrict(VehicleRestriction.TurningYield, lane, maxAdvance);
                                 // Approach an occupied crosswalk under gentle
                                 // braking, retaining the same hard yield point.
                                 if (turn == 3 && maxAdvance < 10f)
@@ -1196,10 +1224,10 @@ public partial struct VehicleTrafficSystem : ISystem
                 int2 swept = graph.Crossover(lane);
                 if (swept.x >= 0)
                 {
-                    maxAdvance = LeaderLimit(swept.x, segment.Length, offset, gap + 1f, trip.Id, car.Distance, maxAdvance, ref leaderSpeed);
-                    maxAdvance = LeaderLimit(swept.y, segment.Length, offset, gap + 1f, trip.Id, car.Distance, maxAdvance, ref leaderSpeed);
+                    maxAdvance = LeaderLimit(swept.x, segment.Length, offset, gap + 1f, trip.Id, car.Distance, maxAdvance, ref leaderSpeed, ref trace);
+                    maxAdvance = LeaderLimit(swept.y, segment.Length, offset, gap + 1f, trip.Id, car.Distance, maxAdvance, ref leaderSpeed, ref trace);
                 }
-                maxAdvance = LeaderLimit(lane, segment.Length, offset, gap, trip.Id, car.Distance, maxAdvance, ref leaderSpeed);
+                maxAdvance = LeaderLimit(lane, segment.Length, offset, gap, trip.Id, car.Distance, maxAdvance, ref leaderSpeed, ref trace);
                 if (maxAdvance < float.PositiveInfinity) break;
                 offset += segment.Length;
             }
@@ -1218,10 +1246,13 @@ public partial struct VehicleTrafficSystem : ISystem
                     2f * brake * math.max(0f, toLine - limit.MaxAdvance));
             }
             limit.TargetSpeed = safeSpeedSquared < target * target ? math.sqrt(safeSpeedSquared) : target;
+            trace.LeaderSpeed = leaderSpeed;
+            trace.Braking = brake;
+            trace.UnconstrainedTargetSpeed = target;
         }
 
         float LeaderLimit(int lane, float length, float offset, float gap, uint trip, float distance, float maxAdvance,
-            ref float leaderSpeed)
+            ref float leaderSpeed, ref VehicleDecision trace)
         {
             int lastBin = Bins.Cell(length);
             for (int cell = math.min(lastBin, Bins.Cell(-offset)); cell <= lastBin; ++cell)
@@ -1237,6 +1268,7 @@ public partial struct VehicleTrafficSystem : ISystem
                     {
                         maxAdvance = room;
                         leaderSpeed = math.abs(other.Speed);
+                        trace.Restrict(VehicleRestriction.Leader, lane, room, other.EntityIndex, other.TripId);
                     }
                     else if (room == maxAdvance) leaderSpeed = math.min(leaderSpeed, math.abs(other.Speed));
                 }
