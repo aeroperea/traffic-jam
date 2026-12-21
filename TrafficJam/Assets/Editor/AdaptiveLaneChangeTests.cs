@@ -229,6 +229,82 @@ public class AdaptiveLaneChangeTests
         return Next(innerThrough, id => graph.Value.Crossover(id).y == exit);
     }
 
+    // Green car behind an outward merge (200055) and police car behind
+    // the inner queue (200710). Hold the blocker still for the entire pass.
+    [TestCase(true, 13.49624f, 3.87518f, 21.05730f, 4.86886f)]
+    [TestCase(false, 16.67317f, 5.54824f, 25.01999f, 5.54541f)]
+    public void CrossoverPassesStoppedCarBeyondTheSharedPavement(bool inward, float mark,
+        float length, float blockedAt, float blockerLength)
+    {
+        int shift = PlannedMerge(inward);
+        var pair = graph.Value.Crossover(shift);
+        int obstacleLane = inward ? PlannedMerge(false) : pair.x;
+        var blocker = Add(3, blockedAt, 0, obstacleLane);
+        var passing = Add(4, mark, 0, shift);
+        float width = inward ? 2.15f : 2.45f;
+        var obstacleSize = new VehicleSize { Length = blockerLength, Width = width };
+        var size = new VehicleSize { Length = length, Width = width };
+        em.SetComponentData(blocker, obstacleSize);
+        em.SetComponentData(passing, size);
+        var obstacle = new TrafficClearanceCheck.Footprint(em.GetComponentData<LocalTransform>(blocker), obstacleSize);
+        world.SetTime(new TimeData(1, 1f / 60f));
+        var movement = world.CreateSystem<KinematicMovementSystem>();
+        for (int tick = 0; tick < 180; ++tick)
+        {
+            traffic.Update(world.Unmanaged);
+            movement.Update(world.Unmanaged);
+            em.SetComponentData(blocker, default(VehicleMotion));
+            progress.Update(world.Unmanaged);
+            var state = em.GetComponentData<VehicleState>(passing);
+            Assert.Greater(state.Speed, 0f, $"Held by the old lane at {state.Distance} m");
+            var body = new TrafficClearanceCheck.Footprint(em.GetComponentData<LocalTransform>(passing), size);
+            Assert.Zero(body.Penetration(obstacle));
+            if (state.Distance > blockedAt + 1f) return;
+        }
+        Assert.Fail("The car never passed the stopped queue.");
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public void MaximumSizeVehiclesClearTheSourceQueueAtThePassBoundary(bool inward)
+    {
+        int shift = PlannedMerge(inward);
+        int source = graph.Value.Crossover(shift).x;
+        float rear = graph.Value.CrossoverFinish(shift) - RoadGraph.CrossoverClearTail;
+        var size = new VehicleSize { Length = RoadGraph.CityMaxLength, Width = 2.45f };
+        VehiclePose.Sample(ref graph.Value, source, rear + size.Length * 0.5f, out var position, out var rotation);
+        // Inflate the stopped truck by 20 cm on each side to test clearance
+        // through the whole bend, including the swinging rear corner.
+        var padded = new VehicleSize { Length = size.Length + 0.4f, Width = size.Width + 0.4f };
+        var stopped = new TrafficClearanceCheck.Footprint(LocalTransform.FromPositionRotation(position, rotation), padded);
+        for (float distance = 0; distance <= graph.Value.Lanes[shift].Length; distance += 0.025f)
+        {
+            VehiclePose.Sample(ref graph.Value, shift, distance, out position, out rotation);
+            var passing = new TrafficClearanceCheck.Footprint(LocalTransform.FromPositionRotation(position, rotation), size);
+            Assert.Zero(passing.Penetration(stopped), $"Insufficient clearance at {distance} m");
+        }
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public void CrossoverStillStopsForAnEarlyBlockerOrOccupiedDestination(bool inward)
+    {
+        int shift = PlannedMerge(inward);
+        var pair = graph.Value.Crossover(shift);
+        var merging = Add(3, 4, 0, shift);
+        var early = Add(4, 10, 0, pair.x);
+        var target = Add(5, 20, 0, pair.y);
+        traffic.Update(world.Unmanaged);
+        var limit = em.GetComponentData<VehicleMotionLimit>(merging);
+        Assert.Zero(limit.MaxAdvance);
+        Assert.AreEqual(early.Index, limit.Decision.BlockerEntityIndex);
+        em.SetComponentData(early, new VehicleState { LaneId = pair.x, Distance = 19 });
+        traffic.Update(world.Unmanaged);
+        limit = em.GetComponentData<VehicleMotionLimit>(merging);
+        Assert.AreEqual(target.Index, limit.Decision.BlockerEntityIndex);
+        Assert.AreEqual(9.2f, limit.MaxAdvance, 0.001f);
+    }
+
     [TestCase(true, 17.4653f, 4.86638f, 9.79892f, 4.86638f)]
     [TestCase(false, 19.77692f, 5.54541f, 11.99626f, 4.41590f)]
     public void ClearLaneRestartsBesideQueuedMerge(bool inward, float mark, float length, float behind, float followerLength)

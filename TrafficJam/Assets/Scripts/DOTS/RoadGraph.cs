@@ -78,11 +78,19 @@ public struct RoadGraph
 
     // Call only on a crossover. The baker ends the lateral sweep at the
     // penultimate sample. Unsampled providers retain both reservations.
-    public bool CrossoverAligned(int lane, float distance)
+    public float CrossoverFinish(int lane)
     {
         ref var path = ref Lanes[lane];
-        return path.SampleCount >= 3 && distance >= Samples[path.FirstSample + path.SampleCount - 2].Distance;
+        return path.SampleCount >= 3 ? Samples[path.FirstSample + path.SampleCount - 2].Distance : float.PositiveInfinity;
     }
+
+    public bool CrossoverAligned(int lane, float distance) => distance >= CrossoverFinish(lane);
+
+    // On both city tapers even the widest truck's nose clears the old
+    // lane before the last 3 m of the curve. The tail still needs its
+    // reservation until alignment. Use arc distance as a conservative
+    // upper bound on how far along the straight the nose can conflict.
+    public const float CrossoverClearTail = 3f;
 
     public int2 Crossover(int lane)
     {

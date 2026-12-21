@@ -1227,9 +1227,18 @@ public partial struct VehicleTrafficSystem : ISystem
                 int2 swept = graph.Crossover(lane);
                 if (swept.x >= 0)
                 {
-                    bool aligned = i == car.RouteIndex && graph.CrossoverAligned(lane, car.Distance);
+                    float finish = graph.CrossoverFinish(lane);
+                    bool aligned = i == car.RouteIndex && car.Distance >= finish;
                     if (!aligned)
-                        maxAdvance = LeaderLimit(swept.x, segment.Length, offset, gap + 1f, trip.Id, car.Distance, maxAdvance, ref leaderSpeed, ref trace);
+                    {
+                        // Bound only the source-lane search. A bumper beyond the
+                        // shared pavement cannot constrain the diverging path.
+                        float sharedEnd = finish - RoadGraph.CrossoverClearTail;
+                        float search = math.min(maxAdvance, offset + sharedEnd - (gap + 1f));
+                        float sourceLimit = LeaderLimit(swept.x, segment.Length, offset, gap + 1f,
+                            trip.Id, car.Distance, search, ref leaderSpeed, ref trace);
+                        if (sourceLimit < search) maxAdvance = sourceLimit;
+                    }
                     float extra = aligned ? segment.Length - graph.Lanes[swept.y].Length : 0f;
                     maxAdvance = LeaderLimit(swept.y, segment.Length, offset + extra, aligned ? gap : gap + 1f,
                         trip.Id, car.Distance, maxAdvance, ref leaderSpeed, ref trace);
