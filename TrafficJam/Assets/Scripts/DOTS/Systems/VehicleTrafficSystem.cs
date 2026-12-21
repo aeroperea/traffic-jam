@@ -301,25 +301,28 @@ public partial struct VehicleTrafficSystem : ISystem
                 Lanes.Add(Bins.Key(sibling, cell), occupant);
             if (graph.FiveLane)
             {
-                int2 crossing = graph.Crossover(car.LaneId);
+                int crossingLane = car.LaneId;
+                int2 crossing = graph.Crossover(crossingLane);
                 float progress = car.Distance;
                 if (crossing.x < 0 && car.RouteIndex > 0 && car.Distance < half)
                 {
-                    crossing = graph.Crossover(route[car.RouteIndex - 1].LaneId);
-                    if (crossing.x >= 0) progress += graph.Lanes[crossing.x].Length;
+                    crossingLane = route[car.RouteIndex - 1].LaneId;
+                    crossing = graph.Crossover(crossingLane);
+                    if (crossing.x >= 0) progress += graph.Lanes[crossingLane].Length;
                 }
                 if (crossing.x >= 0 && crossing.y >= 0)
                 {
-                    // Project the rear into both swept lanes. One extra metre
-                    // covers the difference between arc and road distance and
-                    // the rear corner swing. Never project past the tile end.
+                    // During the sweep allow for corner swing and arc length.
+                    // Once straight, measure the bumper back from the common exit.
+                    bool aligned = graph.CrossoverAligned(crossingLane, progress);
+                    float allowance = aligned ? graph.Lanes[crossingLane].Length - graph.Lanes[crossing.y].Length : 1f;
                     var rear = new Occupant
                     {
                         TripId = trip.Id,
                         EntityIndex = entity.Index,
-                        Distance = math.max(0f, progress - half - 1f)
+                        Distance = math.max(0f, progress - half - allowance)
                     };
-                    Lanes.Add(Bins.Key(crossing.x, 0), rear);
+                    if (!aligned) Lanes.Add(Bins.Key(crossing.x, 0), rear);
                     Lanes.Add(Bins.Key(crossing.y, 0), rear);
                 }
             }
@@ -1224,8 +1227,12 @@ public partial struct VehicleTrafficSystem : ISystem
                 int2 swept = graph.Crossover(lane);
                 if (swept.x >= 0)
                 {
-                    maxAdvance = LeaderLimit(swept.x, segment.Length, offset, gap + 1f, trip.Id, car.Distance, maxAdvance, ref leaderSpeed, ref trace);
-                    maxAdvance = LeaderLimit(swept.y, segment.Length, offset, gap + 1f, trip.Id, car.Distance, maxAdvance, ref leaderSpeed, ref trace);
+                    bool aligned = i == car.RouteIndex && graph.CrossoverAligned(lane, car.Distance);
+                    if (!aligned)
+                        maxAdvance = LeaderLimit(swept.x, segment.Length, offset, gap + 1f, trip.Id, car.Distance, maxAdvance, ref leaderSpeed, ref trace);
+                    float extra = aligned ? segment.Length - graph.Lanes[swept.y].Length : 0f;
+                    maxAdvance = LeaderLimit(swept.y, segment.Length, offset + extra, aligned ? gap : gap + 1f,
+                        trip.Id, car.Distance, maxAdvance, ref leaderSpeed, ref trace);
                 }
                 maxAdvance = LeaderLimit(lane, segment.Length, offset, gap, trip.Id, car.Distance, maxAdvance, ref leaderSpeed, ref trace);
                 if (maxAdvance < float.PositiveInfinity) break;

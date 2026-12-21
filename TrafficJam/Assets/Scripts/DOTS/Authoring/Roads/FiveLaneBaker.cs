@@ -203,11 +203,11 @@ internal static class FiveLaneBaker
         }
         else if (path.Entry != path.Exit)
         {
-            // Shared centre space on short blocks starts only after the
-            // midpoint. A crossover has four straight metres at both ends.
+            // Finish the merge before the common second queue position.
+            // The outward sweep needs a gentler approach past the parking bay.
             bool pocket = path.Exit == Rank.Center;
-            int begin = pocket ? 30 - PocketLength(afterJunction) : 4;
-            int finish = pocket ? begin + TaperLength(afterJunction) : 26;
+            int begin = pocket ? 30 - PocketLength(afterJunction) : 3;
+            int finish = pocket ? begin + TaperLength(afterJunction) : path.Exit == Rank.Outer ? 19 : 17;
             float3 shift = end - start - 30f * heading;
             if (begin > 0) Append(points, first, start + begin * heading);
             for (int i = 1; i <= (finish - begin) * 2; ++i)

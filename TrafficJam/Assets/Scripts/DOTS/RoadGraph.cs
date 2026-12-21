@@ -76,6 +76,14 @@ public struct RoadGraph
             ? tile.FirstLane + (index ^ 2) : -1;
     }
 
+    // Call only on a crossover. The baker ends the lateral sweep at the
+    // penultimate sample. Unsampled providers retain both reservations.
+    public bool CrossoverAligned(int lane, float distance)
+    {
+        ref var path = ref Lanes[lane];
+        return path.SampleCount >= 3 && distance >= Samples[path.FirstSample + path.SampleCount - 2].Distance;
+    }
+
     public int2 Crossover(int lane)
     {
         if (!FiveLane || (uint)lane >= (uint)CrossoverStarts.Length || CrossoverStarts[lane] == 0)

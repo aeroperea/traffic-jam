@@ -53,7 +53,8 @@ public partial struct VehicleRoutingSystem
             int2 pair = graph.Crossover(id);
             if (pair.x >= 0 && pair.y >= 0)
             {
-                Interlocked.Add(ref Queues.ElementAt(pair.x), quarters);
+                if (!graph.CrossoverAligned(id, car.Distance))
+                    Interlocked.Add(ref Queues.ElementAt(pair.x), quarters);
                 Interlocked.Add(ref Queues.ElementAt(pair.y), quarters);
             }
             int sibling = graph.Sibling(id);

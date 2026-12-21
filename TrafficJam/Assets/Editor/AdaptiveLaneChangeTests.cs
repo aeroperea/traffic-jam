@@ -195,6 +195,80 @@ public class AdaptiveLaneChangeTests
     }
 
     [Test]
+    public void StoppedMergeFreesCurbTrafficButStillHoldsTheInnerQueue()
+    {
+        // Reproduce the queue west of the T junction in capture 205225.
+        int shift = Next(through, id => graph.Value.Crossover(id).x == exit);
+        int target = graph.Value.OtherLane(exit);
+        var merging = Add(3, 18.829f, 0, shift);
+        em.SetComponentData(merging, new VehicleSize { Length = 5.54824f, Width = 2.45f });
+        var outer = Add(4, 11.31729f, 0, exit, destination);
+        em.SetComponentData(outer, new VehicleSize { Length = 3.87518f, Width = 2.15f });
+        var innerFollower = Add(5, 10.14f, 0, target);
+        em.SetComponentData(innerFollower, new VehicleSize { Length = 6.23076f, Width = 2.45f });
+        var queue = Add(6, 26.611f, 0, target);
+        em.SetComponentData(queue, new VehicleSize { Length = 4.41590f, Width = 2.45f });
+        traffic.Update(world.Unmanaged);
+        var limit = em.GetComponentData<VehicleMotionLimit>(outer);
+        Assert.Greater(limit.MaxAdvance, 15f, "The curb lane is clear alongside the stopped queue.");
+        Assert.Greater(limit.TargetSpeed, 0f);
+        Assert.AreEqual(merging.Index, em.GetComponentData<VehicleMotionLimit>(innerFollower).Decision.BlockerEntityIndex);
+        Assert.AreEqual(queue.Index, em.GetComponentData<VehicleMotionLimit>(merging).Decision.BlockerEntityIndex);
+
+        // A passing car in the former lane must not pin the merged car there.
+        em.SetComponentData(outer, new VehicleState { LaneId = exit, Distance = 21f });
+        em.DestroyEntity(queue);
+        traffic.Update(world.Unmanaged);
+        Assert.Greater(em.GetComponentData<VehicleMotionLimit>(merging).TargetSpeed, 0f);
+    }
+
+    int PlannedMerge(bool inward)
+    {
+        if (inward) return Next(through, id => graph.Value.Crossover(id).x == exit);
+        int innerThrough = Next(inner, id => graph.Value.Lanes[id].DirectionKey == graph.Value.Lanes[through].DirectionKey);
+        return Next(innerThrough, id => graph.Value.Crossover(id).y == exit);
+    }
+
+    [TestCase(true, 17.4653f, 4.86638f, 9.79892f, 4.86638f)]
+    [TestCase(false, 19.77692f, 5.54541f, 11.99626f, 4.41590f)]
+    public void ClearLaneRestartsBesideQueuedMerge(bool inward, float mark, float length, float behind, float followerLength)
+    {
+        int shift = PlannedMerge(inward);
+        var pair = graph.Value.Crossover(shift);
+        var merging = Add(3, mark, 0, shift);
+        em.SetComponentData(merging, new VehicleSize { Length = length, Width = 2.45f });
+        var follower = Add(4, behind, 0, pair.x);
+        em.SetComponentData(follower, new VehicleSize { Length = followerLength, Width = 2.45f });
+        traffic.Update(world.Unmanaged);
+        world.CreateSystem<KinematicMovementSystem>().Update(world.Unmanaged);
+        progress.Update(world.Unmanaged);
+        Assert.Greater(em.GetComponentData<VehicleState>(follower).Distance, behind);
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public void MergeClearsParkedCarsAndReleasesOnlyAfterSeparation(bool inward)
+    {
+        int lane = PlannedMerge(inward);
+        int source = graph.Value.Crossover(lane).x;
+        VehiclePose.Sample(ref graph.Value, exit, 15f, out var bay, out var heading);
+        bay += math.mul(heading, new float3(CurbParking.PocketRoadOffset, 0, 0));
+        var parked = new TrafficClearanceCheck.Footprint(LocalTransform.FromPositionRotation(bay, heading),
+            new VehicleSize { Length = 5f, Width = 2.15f });
+        var size = new VehicleSize { Length = RoadGraph.CityMaxLength, Width = 2.45f };
+        for (float distance = 0; distance < graph.Value.Lanes[lane].Length; distance += 0.05f)
+        {
+            VehiclePose.Sample(ref graph.Value, lane, distance, out var point, out var rotation);
+            var body = new TrafficClearanceCheck.Footprint(LocalTransform.FromPositionRotation(point, rotation), size);
+            Assert.LessOrEqual(body.Penetration(parked), TrafficClearanceCheck.Tolerance, $"Parking at {distance}");
+            if (!graph.Value.CrossoverAligned(lane, distance)) continue;
+            VehiclePose.Sample(ref graph.Value, source, distance, out var beside, out var straight);
+            var passing = new TrafficClearanceCheck.Footprint(LocalTransform.FromPositionRotation(beside, straight), size);
+            Assert.LessOrEqual(body.Penetration(passing), TrafficClearanceCheck.Tolerance, $"Passing at {distance}");
+        }
+    }
+
+    [Test]
     public void LongVehicleAtTheLineFreesTheOtherQueueOnlyAfterPhysicalSeparation()
     {
         ref var roads = ref graph.Value;
